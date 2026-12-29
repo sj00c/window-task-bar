@@ -51,6 +51,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "version.h"
@@ -70,9 +71,10 @@ constexpr UINT kMsgRefresh = WM_APP + 2;
 constexpr UINT kMsgAppBar = WM_APP + 3;
 constexpr UINT kMsgNameFolder = WM_APP + 4;
 constexpr UINT kMsgSettings = WM_APP + 5;
+constexpr UINT kMsgTick = WM_APP + 6;
 constexpr UINT_PTR kTimerReload = 1, kTimerAnimate = 2, kTimerShrink = 3, kTimerIme = 4, kTimerTray = 5, kTimerZoom = 6;
-constexpr UINT_PTR kTimerEdge = 7, kTimerSlide = 8, kTimerSpring = 9;
-constexpr UINT kEdgeInterval = 100, kSpringDelay = 600;
+constexpr UINT_PTR kTimerEdge = 7, kTimerSlide = 8, kTimerSpring = 9, kTimerRoom = 10;
+constexpr UINT kEdgeInterval = 100, kSpringDelay = 600, kRoomDelay = 80;
 const UINT kMsgDragImage = RegisterWindowMessageW(DI_GETDRAGIMAGE);
 constexpr wchar_t kBarClass[] = L"TaskDeckBar";
 constexpr wchar_t kPopupClass[] = L"TaskDeckPopup";
@@ -469,7 +471,10 @@ struct App {
     int outside = 0;
     RECT barRect{};
     int hover = kNone, press = kNone;
-    int drop = kNone, dropGap = kNone;  // A drag is over this place, or between places.
+    int drop = kNone, dropGap = kNone;  // A drag is over this place, or before this one.
+    // Before each place, in slots: one where room is made for what is dragged, minus one where that came from.
+    std::vector<float> rooms;
+    ULONGLONG roomAt = 0;  // When to begin with that.
     POINT pressAt{};
     bool magnify = true, blur = true;
     float clear = kClear;  // How much of what is behind shines through the blurred panels.
@@ -484,9 +489,11 @@ struct App {
     int popupHover = kNone, popupPress = kNone, popupDrop = kNone;
     POINT popupPressAt{}, popupPos{};
     SIZE popupSize{};
+    std::vector<D2D1_POINT_2F> spots;  // Where the items of the open folder are, on the way to their cells.
     bool sprung = false;  // Opened by a drag, and closes with it.
     fs::path dragged;     // Shortcut being dragged out of the popup or off the dock.
     Held held;
+    std::atomic<bool> ticking = false;
 
     std::deque<MenuEntry> entries;  // Of the open menu, which points at them.
 
@@ -520,6 +527,20 @@ int Count(const List& list) { return static_cast<int>(list.size()); }
 
 bool Contains(const D2D1_RECT_F& r, D2D1_POINT_2F at) {
     return at.x >= r.left && at.x < r.right && at.y >= r.top && at.y < r.bottom;
+}
+
+// Windows has a setting for people whom motion bothers.
+bool Animated() {
+    BOOL animated = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animated, 0);
+    return animated;
+}
+
+// Moves a value part of the way, slower as it gets close; true once it is there.
+bool Ease(float& value, float target, float close = 0.02f) {
+    const float step = target - value;
+    value = std::abs(step) < close || !Animated() ? target : value + step * 0.3f;
+    return value == target;
 }
 
 std::wstring TextOf(HWND hwnd) {
@@ -1420,8 +1441,7 @@ D2D1_RECT_F PopupCell(int index) {
     return {x, y, x + kCellW, y + kCellH};
 }
 
-D2D1_RECT_F CellIcon(int index) {
-    const auto cell = PopupCell(index);
+D2D1_RECT_F CellIcon(const D2D1_RECT_F& cell) {
     const float x = cell.left + (kCellW - kIcon) / 2, y = cell.top + 9;
     return {x, y, x + kIcon, y + kIcon};
 }
@@ -1437,23 +1457,28 @@ int HeldIn(const Group& group) {
     return item == group.items.end() ? kNone : static_cast<int>(item - group.items.begin());
 }
 
+// The cell an item of a folder belongs in, or none while it makes way; the one after the last adds another. What is
+// dragged over the folder gets a cell to itself.
+int CellOf(const Group& group, int index) {
+    const int held = HeldIn(group), drop = g.popupDrop;
+    if (drop < 0) return index;
+    if (index == held || (index == Count(group.items) && held < 0)) return kNone;
+    const int place = held >= 0 && index > held ? index - 1 : index;
+    return place >= drop ? place + 1 : place;
+}
+
 void DrawFolder(const Group& group) {
     auto& s = g.popup;
-    const int count = Count(group.items), held = HeldIn(group), drop = g.popupDrop;
+    const int count = Count(group.items), held = HeldIn(group);
     auto mark = [&](const D2D1_RECT_F& cell) {
         s.Fill({cell.left + 3, cell.top + 2, cell.right - 3, cell.bottom - 2}, 12, Ink(0.10f));
     };
-    if (drop >= 0) mark(PopupCell(drop));
+    if (g.popupDrop >= 0) mark(PopupCell(g.popupDrop));
     for (int i = 0; i <= count; i++) {
+        if (CellOf(group, i) == kNone) continue;
         const bool add = i == count;
-        int place = i;
-        if (drop >= 0) {
-            // The others make room where the dragged one would go.
-            if (i == held || (add && held < 0)) continue;
-            if (held >= 0 && i > held) place--;
-            if (place >= drop) place++;
-        }
-        const auto cell = PopupCell(place), icon = CellIcon(place);
+        const auto [x, y] = g.spots[i];
+        const D2D1_RECT_F cell{x, y, x + kCellW, y + kCellH}, icon = CellIcon(cell);
         if (g.popupHover == (add ? kPlus : i)) mark(cell);
         s.Text(add ? L"앱 추가" : group.items[i].name, g.caption.Get(),
                {cell.left + 6, icon.bottom + 11, cell.right - 6, cell.bottom - 4}, Ink(add ? 0.6f : 0.92f));
@@ -1518,6 +1543,26 @@ void DrawPopup() {
     s.behind.Follow(g.blur);
 }
 
+// Moves the items of the open folder towards their cells; true once all are there.
+bool GlideItems() {
+    if (g.popupGroup < 0 || g.view != View::Folder) return true;
+    bool there = true, moved = false;
+    for (int i = 0; i < Count(g.spots); i++) {
+        const int place = CellOf(g.groups[g.popupGroup], i);
+        const auto cell = PopupCell(place == kNone ? i : place);
+        auto& spot = g.spots[i];
+        if (place == kNone) {
+            spot = {cell.left, cell.top};
+            continue;
+        }
+        moved = moved || spot.x != cell.left || spot.y != cell.top;
+        const bool across = Ease(spot.x, cell.left, 1), down = Ease(spot.y, cell.top, 1);
+        there = there && across && down;
+    }
+    if (moved) DrawPopup();
+    return there;
+}
+
 void PlaceEditor(D2D1_RECT_F r) {
     auto px = [](float dips) { return static_cast<int>(std::lround(dips * g.ui)); };
     int width = px(r.right - r.left), height = px(r.bottom - r.top), line = px(19);
@@ -1534,6 +1579,11 @@ void LayoutPopup() {
     if (g.view == View::Folder) {
         int cells = Count(g.groups[g.popupGroup].items) + 1;
         g.popupColumns = cells <= 3 ? 3 : cells <= 12 ? 4 : cells <= 24 ? 6 : 8;
+        g.spots.clear();
+        for (int i = 0; i < cells; i++) {
+            const auto cell = PopupCell(i);
+            g.spots.push_back({cell.left, cell.top});
+        }
         width = g.popupColumns * kCellW + 2 * kPopupPad;
         height = (cells + g.popupColumns - 1) / g.popupColumns * kCellH + kTitleH + 2 * kPopupPad;
     }
@@ -1906,8 +1956,17 @@ void Drag(HWND from, IShellItem* item, DWORD allowed) {
     ComPtr<IDataObject> data;
     DWORD effect = 0;
     g.hover = kNone;
-    if (item && SUCCEEDED(item->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data))))
+    if (item && SUCCEEDED(item->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data)))) {
+        // Windows holds back timers, and with them all that moves, for as long as it has the drag in hand.
+        std::atomic<bool> over = false;
+        std::thread ticker([&over, bar = g.bar.hwnd] {
+            for (; !over; Sleep(10))
+                if (!g.ticking.exchange(true)) SendNotifyMessageW(bar, kMsgTick, 0, 0);
+        });
         SHDoDragDrop(from, data.Get(), nullptr, allowed, &effect);
+        over = true;
+        ticker.join();
+    }
     g.held = {};
 }
 
@@ -1918,6 +1977,7 @@ void DragShortcut(HWND from, const fs::path& path) {
     if (g.popupGroup >= 0) DrawPopup();
     Drag(from, ShellItem(g.dragged).Get(), DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK);
     g.dragged.clear();
+    SetTimer(g.bar.hwnd, kTimerRoom, 10, nullptr);
     if (g.popupGroup >= 0) DrawPopup();
 }
 
@@ -1972,7 +2032,7 @@ LRESULT CALLBACK PopupProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
         if (g.popupGroup < 0) return 0;
         if ((wparam & MK_LBUTTON) && g.view == View::Folder && g.popupPress >= 0 && Dragging(g.popupPressAt, at)) {
             const auto& item = g.groups[g.popupGroup].items[g.popupPress];
-            Hold(g.popup, item.big, CellIcon(g.popupPress), g.ui, at);
+            Hold(g.popup, item.big, CellIcon(PopupCell(g.popupPress)), g.ui, at);
             DragShortcut(hwnd, item.path);
             return 0;
         }
@@ -2100,7 +2160,16 @@ Layout LayoutAt(int level) {
     return next;
 }
 
-// Icons near the pointer swell and push the others outwards, while the spot under the pointer stays put.
+// The place on the dock that is being dragged, if it is one of them.
+int HeldPlace() { return g.reordering ? g.press : GroupIndex(g.dragged); }
+
+float RoomBefore(int code) {
+    const int place = code == kPlus ? Count(g.groups) : code;
+    return place >= 0 && place < Count(g.rooms) ? g.rooms[place] * kSlot : 0;
+}
+
+// Icons near the pointer swell and push the others outwards, while the spot under the pointer stays put. Room made for
+// what is dragged pushes to both sides.
 void Arrange(Layout& layout) {
     float first = layout.width, last = 0;
     for (auto& segment : layout.segments) {
@@ -2113,13 +2182,14 @@ void Arrange(Layout& layout) {
         float swell = std::cos(distance * std::numbers::pi_v<float> / 2);
         segment.zoom += kZoomGain * g.zoom * swell * swell;
     }
-    float anchor = first < last ? std::clamp(g.pointer, first, last) : 0, x = 0, moved = 0;
+    float anchor = first < last ? std::clamp(g.pointer, first, last) : 0, x = 0, moved = 0, made = 0;
     for (auto& segment : layout.segments) {
         if (anchor >= segment.start) moved = x + std::min(anchor - segment.start, segment.width) * segment.zoom;
-        segment.x = x;
+        made += RoomBefore(segment.code);
+        segment.x = x + made;
         x += segment.width * segment.zoom;
     }
-    for (auto& segment : layout.segments) segment.x += anchor - moved;
+    for (auto& segment : layout.segments) segment.x += anchor - moved - made / 2;
     if (!g.reordering) return;
     // A folder being moved stays under the pointer while the others give way.
     auto held = std::ranges::find(layout.segments, g.press, &Segment::code);
@@ -2254,7 +2324,7 @@ void DrawSeparator(float x, float y) {
 // Looks like any other separator until it is of use.
 void DrawPlus(float x, float y) {
     bool active = g.hover == kPlus || g.drop == kPlus;
-    if (!active && g.drop == kNone && g.dropGap == kNone) return DrawSeparator(x, y);
+    if (!active && (g.reordering || (g.drop == kNone && g.dropGap == kNone))) return DrawSeparator(x, y);
     float w = Vertical() ? 17 : kPlusW / 2, h = Vertical() ? kPlusW / 2 : 17;
     g.bar.Fill({x - w, y - h, x + w, y + h}, 8, Ink(active ? 0.24f : 0.10f));
     g.bar.Plus(x, y, 6, Ink(active ? 1.0f : 0.7f));
@@ -2488,22 +2558,22 @@ void DrawBar() {
         s.rt->SetTransform(at);
         DrawSegment(segment);
     };
-    // The one being moved comes last, over the others.
-    for (bool held : {false, true})
+    // A folder being moved comes last, over the others. An app is off the dock, under the pointer.
+    const int held = HeldPlace();
+    for (auto& segment : g.layout.segments)
+        if (Exists(segment.code) && (held == kNone || segment.code != held)) draw(segment);
+    if (g.reordering)
         for (auto& segment : g.layout.segments)
-            if (Exists(segment.code) && (g.reordering && segment.code == g.press) == held) draw(segment);
+            if (segment.code == held) draw(segment);
     s.rt->SetTransform(Matrix::Identity());
     for (auto& segment : g.layout.segments) {
-        if ((segment.code >= 0 || segment.code <= kOpen) && Exists(segment.code)) {
+        const bool here = g.reordering || held == kNone || segment.code != held;
+        if ((segment.code >= 0 || segment.code <= kOpen) && Exists(segment.code) && here) {
             // One dot for a place that is open; among the open apps, one for every window up to three.
             const int dots = std::min(Count(WindowsAt(segment.code)), segment.code <= kOpen ? 3 : 1);
             for (int i = 0; i < dots; i++)
                 DrawRunning(s, ToWindow(left + segment.Center() + (i - (dots - 1) / 2.0f) * 7, top + kIconBottom + 6));
         }
-        bool after = g.dropGap == Count(g.groups) ? segment.code == kPlus : segment.code == g.dropGap;
-        float x = left + segment.x;
-        if (g.dropGap >= 0 && after)
-            s.Fill(ToWindow({x - 1.5f, top + kTile.top, x + 1.5f, top + kTile.bottom}), 1.5f, Tint(kAccent));
     }
     if (moving) s.rt->PopAxisAlignedClip();
     // Nothing may stick out onto a screen below, least of all while the dock slides away.
@@ -2531,11 +2601,45 @@ bool OutOfWay() {
     return (g.fullscreen || (g.mode == Mode::Hidden && !IsWindowVisible(g.settings.hwnd))) && !g.revealed;
 }
 
-// Moves a value part of the way, slower as it gets close; true once it is there.
-bool Ease(float& value, float target) {
-    float step = target - value;
-    value = std::abs(step) < 0.02f ? target : value + step * 0.3f;
-    return value == target;
+// Moves the places on the dock apart where what is dragged would go, and together where it came from. True once done.
+// While the drag is over a place all stay where they are, or that place would dodge it.
+bool MakeRoom() {
+    if (g.drop != kNone) return true;
+    if (GetTickCount64() < g.roomAt) return false;
+    const int held = HeldPlace();
+    g.rooms.resize(g.groups.size() + 1);
+    bool done = true;
+    for (int i = 0; i < Count(g.rooms); i++) {
+        const float wanted = i == g.dropGap ? 1.0f : 0.0f;
+        done = Ease(g.rooms[i], i == held ? wanted - 1 : wanted) && done;
+    }
+    DrawBar();
+    return done;
+}
+
+// Something is about to be taken from one place on the dock, or put in another, or both. Carries over what room there
+// was, so that nothing jumps.
+void TakeRoom(int from, int to) {
+    auto& rooms = g.rooms;
+    rooms.resize(g.groups.size() + 1);
+    if (from >= 0) {
+        const float hole = rooms[from] + 1;
+        rooms.erase(rooms.begin() + from);
+        rooms[from] += hole;
+    }
+    if (to >= 0) {
+        rooms.insert(rooms.begin() + to, rooms[to] - 1);
+        rooms[to + 1] = 0;
+    }
+    const float wider = ((to >= 0 ? 1 : 0) - (from >= 0 ? 1 : 0)) * kSlot;
+    g.shown += wider;
+    g.target.width += wider;
+    SetTimer(g.bar.hwnd, kTimerRoom, 10, nullptr);
+}
+
+void StepRoom() {
+    const bool dock = MakeRoom(), folder = GlideItems();
+    if (dock && folder) KillTimer(g.bar.hwnd, kTimerRoom);
 }
 
 void StepSlide() {
@@ -2562,9 +2666,7 @@ void SetTarget(const Layout& next) {
         return;
     }
     g.target = next;
-    BOOL animated = TRUE;
-    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animated, 0);
-    if (!visible || !animated) {
+    if (!visible || !Animated() || (g.shown == next.width && g.shownH == next.height)) {
         KillTimer(g.bar.hwnd, kTimerAnimate);
         g.layout = next;
         g.shown = next.width;
@@ -2948,6 +3050,29 @@ ComPtr<IShellItemArray> DroppedItems(IDataObject* data) {
     return items;
 }
 
+// What a drag over this spot along the dock would drop into, or else the place it would go before.
+std::pair<int, int> DropAt(float along) {
+    const int held = HeldPlace();
+    for (auto& place : g.layout.segments) {
+        const int code = place.code;
+        if (code == kPlus) {
+            if (along < place.x) return {kNone, held >= 0 && held == Count(g.groups) - 1 ? held : Count(g.groups)};
+            return {along < place.End() ? kPlus : kNone, kNone};
+        }
+        if (code < 0 || !Exists(code)) continue;
+        if (code == 0 && along < place.x - RoomBefore(0) - kSectionGap / 2) break;
+        if (code == held) {
+            if (along < place.End()) return {kNone, held};
+            continue;
+        }
+        // The middle of a place drops into it, its sides drop beside it. Of a folder that is all of the icon.
+        const float side = (g.groups[code].single ? 0.25f : kTile.left / kSlot) * (place.End() - place.x);
+        if (along < place.x + side) return {kNone, held >= 0 && code == held + 1 ? held : code};
+        if (along < place.End() - side) return {code, kNone};
+    }
+    return {kNone, kNone};
+}
+
 // A drag that rests on a folder opens it, so that the place in there can be chosen. It closes soon after the drag has
 // left it or ended.
 void Spring() {
@@ -3006,18 +3131,21 @@ public:
         int index = gap;
         if (OnPopup()) {
             const auto& group = g.groups[g.popupGroup];
-            const int held = HeldIn(group);
+            const int before = HeldIn(group);
             directory = group.path;
-            index = held >= 0 && held < target ? target + 1 : target;  // Counted with the one that moves.
+            index = before >= 0 && before < target ? target + 1 : target;  // Counted with the one that moves.
         } else if (gap == kNone) {
             // Dropping one app on another makes a folder of the two.
             bool fresh = target == kPlus || g.groups[target].single;
+            if (target == kPlus) TakeRoom(kNone, Count(g.groups));
             int group = target == kPlus ? NewGroup() : fresh ? FolderFrom(target) : target;
             if (group < 0) return S_OK;
             directory = g.groups[group].path;
             index = Count(g.groups[group].items);
             if (fresh) g.nameNext = directory;
         }
+        const int held = HeldPlace();
+        TakeRoom(held, held >= 0 && gap > held ? gap - 1 : gap);
         if (!g.dragged.empty()) MoveItem(g.dragged, directory, index);
         else AddItems(items.Get(), directory, index);
         // Once the drag is over, so that the name box can take the focus.
@@ -3036,8 +3164,10 @@ private:
             if (g.drop == target && g.dropGap == gap) return;
             g.drop = target;
             g.dropGap = gap;
+            g.roomAt = GetTickCount64() + kRoomDelay;  // Passing over leaves everything where it is.
             DrawBar();
         }
+        SetTimer(g.bar.hwnd, kTimerRoom, 10, nullptr);
         SetTimer(g.bar.hwnd, kTimerSpring, kSpringDelay, nullptr);
     }
 
@@ -3054,19 +3184,9 @@ private:
         } else if (items_ && !OnPopup()) {
             Peek();
             ZoomTo(0);
-            target = BarHit(at);
-            if (target >= 0) {
-                // The middle of a place drops into it, its sides drop beside it. Of a folder that is all of the icon.
-                auto place = std::ranges::find(g.layout.segments, target, &Segment::code);
-                float along = (FromWindow(at).x - ContentLeft() - place->x) / (place->width * place->zoom);
-                float side = g.groups[target].single ? 0.25f : kTile.left / kSlot;
-                bool itself = g.groups[target].path == g.dragged;
-                if (along < side || itself) gap = target;
-                else if (along > 1 - side) gap = target + 1;
-                if (gap != kNone) target = kNone;
-            } else if (target != kPlus) {
-                target = kNone;
-            }
+            const auto [x, y] = FromWindow(at);
+            const auto panel = Panel();
+            if (y >= panel.top && y < panel.bottom) std::tie(target, gap) = DropAt(x - ContentLeft());
         }
         Mark(target, gap);
         if (target == kNone && gap == kNone) return DROPEFFECT_NONE;
@@ -3681,6 +3801,10 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
     case kMsgSettings:
         OpenSettings(g.page);
         return 0;
+    case kMsgTick:
+        for (MSG timer; PeekMessageW(&timer, nullptr, WM_TIMER, WM_TIMER, PM_REMOVE);) DispatchMessageW(&timer);
+        g.ticking = false;
+        return 0;
     case WM_MEASUREITEM:
         MeasureMenuItem(*reinterpret_cast<MEASUREITEMSTRUCT*>(lparam));
         return TRUE;
@@ -3700,6 +3824,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         case kTimerEdge: WatchEdge(); break;
         case kTimerShrink: ShrinkWhenLeft(); break;
         case kTimerSpring: Spring(); break;
+        case kTimerRoom: StepRoom(); break;
         case kTimerIme: UpdateIme(); break;
         case kTimerTray:
             KillTimer(hwnd, kTimerTray);
@@ -3762,13 +3887,10 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         if (g.reordering) {
             auto first = std::ranges::find(g.layout.segments, 0, &Segment::code);
             g.pointer = FromWindow(at).x - ContentLeft();
-            int to = std::clamp(static_cast<int>((g.pointer - first->start) / kSlot), 0, Count(g.groups) - 1);
-            if (to != g.press) {
-                auto from = g.groups.begin() + g.press, target = g.groups.begin() + to;
-                if (to > g.press) std::rotate(from, from + 1, target + 1);
-                else std::rotate(target, from, from + 1);
-                g.press = g.hover = to;
-            }
+            const float middle = g.pointer - g.grip + kSlot / 2;
+            const int to = std::clamp(static_cast<int>((middle - first->start) / kSlot), 0, Count(g.groups) - 1);
+            g.dropGap = to > g.press ? to + 1 : to;
+            SetTimer(hwnd, kTimerRoom, 10, nullptr);
             DrawBar();
             return 0;
         }
@@ -3794,10 +3916,15 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         SetCapture(hwnd);
         return 0;
     case WM_LBUTTONUP: {
-        int press = g.press, hit = BarHit(at);
+        int press = g.press, hit = BarHit(at), gap = g.dropGap;
         bool moved = g.reordering, resized = g.resizing;
         ReleaseCapture();
         if (moved) {
+            const auto from = g.groups.begin() + press, to = g.groups.begin() + gap;
+            TakeRoom(press, gap > press ? gap - 1 : gap);
+            if (gap > press) std::rotate(from, from + 1, to);
+            else std::rotate(to, from, from + 1);
+            DrawBar();
             WriteOrder(g.root, FileNames(g.groups));
         } else if (resized) {
             SaveDockSize();
@@ -3810,7 +3937,10 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
     case WM_CAPTURECHANGED:
         g.press = kNone;
         g.resizing = false;
-        if (std::exchange(g.reordering, false)) DrawBar();
+        if (std::exchange(g.reordering, false)) {
+            g.dropGap = kNone;
+            SetTimer(hwnd, kTimerRoom, 10, nullptr);
+        }
         return 0;
     case WM_RBUTTONUP:
         if (int hit = BarHit(at); hit <= kOpen) OpenAppMenu(kOpen - hit);
