@@ -74,7 +74,7 @@ constexpr UINT kMsgSettings = WM_APP + 5;
 constexpr UINT kMsgTick = WM_APP + 6;
 constexpr UINT_PTR kTimerReload = 1, kTimerAnimate = 2, kTimerShrink = 3, kTimerIme = 4, kTimerTray = 5, kTimerZoom = 6;
 constexpr UINT_PTR kTimerEdge = 7, kTimerSlide = 8, kTimerSpring = 9, kTimerRoom = 10;
-constexpr UINT kEdgeInterval = 100, kSpringDelay = 600, kRoomDelay = 80;
+constexpr UINT kEdgeInterval = 100, kSpringDelay = 600;
 const UINT kMsgDragImage = RegisterWindowMessageW(DI_GETDRAGIMAGE);
 constexpr wchar_t kBarClass[] = L"TaskDeckBar";
 constexpr wchar_t kPopupClass[] = L"TaskDeckPopup";
@@ -170,6 +170,7 @@ struct OpenApp {
     ComPtr<IShellItem> source;
     ComPtr<ID2D1Bitmap> icon, zoomed;
     std::vector<HWND> windows;  // Most recently used first.
+    float room = 0;             // See Group.
 };
 
 // One place on the dock: a folder, or a single app.
@@ -179,6 +180,7 @@ struct Group {
     std::vector<Item> items;
     bool single = false;
     int color = kNone;  // Of a folder, as 0xRRGGBB.
+    float room = 0;     // Before it on the dock: some where others make way, less than none until it has grown into its place.
 };
 
 struct MenuEntry {
@@ -472,9 +474,9 @@ struct App {
     RECT barRect{};
     int hover = kNone, press = kNone;
     int drop = kNone, dropGap = kNone;  // A drag is over this place, or before this one.
-    // Before each place, in slots: one where room is made for what is dragged, minus one where that came from.
-    std::vector<float> rooms;
-    ULONGLONG roomAt = 0;  // When to begin with that.
+    float plusRoom = 0, endRoom = 0;  // The room before the plus, and after the open apps.
+    float margin = 0;                 // On either side of the dock in its window.
+    int roomGap = kNone;              // The place room is made before: the last gap the drag was over.
     POINT pressAt{};
     bool magnify = true, blur = true;
     float clear = kClear;  // How much of what is behind shines through the blurred panels.
@@ -1026,8 +1028,67 @@ Item LoadItem(const fs::path& path, bool single) {
     return item;
 }
 
+const std::wstring& KeyOf(const Group& group) { return group.path.native(); }
+const std::wstring& KeyOf(const OpenApp& app) { return app.key; }
+
+using Rooms = std::vector<std::pair<std::wstring, float>>;
+
+template <class Place>
+Rooms RoomsOf(const std::vector<Place>& places) {
+    Rooms rooms;
+    for (auto& place : places) rooms.push_back({KeyOf(place), place.room});
+    return rooms;
+}
+
+// Hands the room between places on to what has become of them, so that nothing jumps on the dock: one that has come
+// grows into its place, and the others close up on one that has gone. The one moved by hand has done both.
+template <class Place>
+void CarryRooms(const Rooms& before, std::vector<Place>& places, float& end, const std::wstring& moved = {}) {
+    auto same = [](const auto& old, const Place& place) { return old.first == KeyOf(place); };
+    if (before.empty()) return;
+    if (std::ranges::equal(before, places, same)) {
+        for (size_t i = 0; i < places.size(); i++) places[i].room = before[i].second;
+        return;
+    }
+    const auto none = std::ssize(before);
+    auto was = [&](const Place& place) {
+        return std::ranges::find(before, KeyOf(place), &Rooms::value_type::first) - before.begin();
+    };
+    bool sorted = true;
+    for (std::ptrdiff_t last = 0; auto& place : places) {
+        if (was(place) == none) continue;
+        sorted = sorted && was(place) >= last;
+        last = was(place);
+    }
+    auto fresh = [&](const Place& place) { return was(place) == none || (!sorted && KeyOf(place) == moved); };
+    float gone = 0;
+    std::ptrdiff_t next = 0;
+    auto skip = [&](std::ptrdiff_t until) {
+        for (; next < until; next++) gone += kSlot + before[next].second;
+    };
+    for (auto& place : places) {
+        if (fresh(place)) continue;
+        const auto at = was(place);
+        skip(at);
+        next = std::max(next, at + 1);
+        place.room = before[at].second + std::exchange(gone, 0.0f);
+    }
+    skip(none);
+    end += gone;
+    // From the end, as one that comes takes up the room there is before the next.
+    float* after = &end;
+    for (auto place = places.rbegin(); place != places.rend(); after = &place->room, ++place) {
+        if (!fresh(*place)) continue;
+        const float room = *after - kSlot;
+        place->room = std::min(room, 0.0f);
+        *after = room - place->room;
+    }
+    SetTimer(g.bar.hwnd, kTimerRoom, 10, nullptr);
+}
+
 // Reads the directories. Unchanged items are kept, because loading icons takes long enough to be felt.
 void LoadGroups() {
+    const auto rooms = RoomsOf(g.groups);
     auto before = std::exchange(g.groups, {});
     auto load = [&](const fs::path& path, bool single) {
         std::error_code error;
@@ -1053,6 +1114,7 @@ void LoadGroups() {
         g.groups.push_back(std::move(group));
     }
     PaintNewGroups();
+    CarryRooms(rooms, g.groups, g.plusRoom, g.dragged.native());
 }
 
 int GroupIndex(const fs::path& path) {
@@ -1350,6 +1412,7 @@ int Alerts(const std::wstring& id) {
 }
 
 void UpdateWindows() {
+    const auto rooms = RoomsOf(g.openApps);
     for (auto& group : g.groups)
         for (auto& item : group.items) item.windows.clear();
     for (auto& app : g.openApps) app.windows.clear();
@@ -1390,6 +1453,7 @@ void UpdateWindows() {
         app->windows.push_back(window.hwnd);
     }
     std::erase_if(g.openApps, [](auto& app) { return app.windows.empty(); });
+    CarryRooms(rooms, g.openApps, g.endRoom);
     for (auto& app : g.openApps) {
         if (app.icon) continue;
         app.icon = BestIcon(app.iconFile, app.iconIndex, app.source.Get(), kApp, g.scale, g.bar);
@@ -1957,7 +2021,6 @@ void Drag(HWND from, IShellItem* item, DWORD allowed) {
     DWORD effect = 0;
     g.hover = kNone;
     if (item && SUCCEEDED(item->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data)))) {
-        // Windows holds back timers, and with them all that moves, for as long as it has the drag in hand.
         std::atomic<bool> over = false;
         std::thread ticker([&over, bar = g.bar.hwnd] {
             for (; !over; Sleep(10))
@@ -2164,8 +2227,10 @@ Layout LayoutAt(int level) {
 int HeldPlace() { return g.reordering ? g.press : GroupIndex(g.dragged); }
 
 float RoomBefore(int code) {
-    const int place = code == kPlus ? Count(g.groups) : code;
-    return place >= 0 && place < Count(g.rooms) ? g.rooms[place] * kSlot : 0;
+    if (code == kPlus) return g.plusRoom;
+    if (code == kStats) return g.layout.level == kFoldedLevel ? 0 : g.endRoom;
+    if (code >= 0) return code < Count(g.groups) ? g.groups[code].room : 0;
+    return code <= kOpen && kOpen - code < Count(g.openApps) ? g.openApps[kOpen - code].room : 0;
 }
 
 // Icons near the pointer swell and push the others outwards, while the spot under the pointer stays put. Room made for
@@ -2205,14 +2270,14 @@ Layout ChooseLayout(float available) {
     return LayoutAt(level);
 }
 
-// The dock is centered, so while its width changes both sides close in on the content.
-float ContentLeft() { return kZoomPad + kGripW + (g.shown - g.layout.width) / 2; }
+// The dock is centered, so while it folds both sides close in on the content.
+float ContentLeft() { return g.margin + kGripW + (g.shown - g.layout.width) / 2; }
 
-// The visible dock within its window, wider than g.shown while icons are swollen.
+// The visible dock within its window, wider than g.shown while icons are swollen or make room.
 D2D1_RECT_F Panel() {
     const auto& segments = g.layout.segments;
     const auto& last = segments.back();
-    return {kZoomPad + segments.front().x, kZoomRise, kZoomPad + g.shown + last.End() - (last.start + last.width),
+    return {g.margin + segments.front().x, kZoomRise, g.margin + g.shown + last.End() - (last.start + last.width),
             kZoomRise + g.shownH};
 }
 
@@ -2523,17 +2588,22 @@ void DrawBar() {
         s.Line(ToWindow(tip, middle), ToWindow(tail, middle + reach), 1.5f, Ink(grip ? 1.0f : 0.45f));
     }
 
-    // Swollen icons rise above the panel, so clip only while the dock itself is changing size.
-    bool moving = g.shown != g.layout.width || g.shownH != g.layout.height;
-    if (moving)
-        s.rt->PushAxisAlignedClip(ToWindow({panel.left + kGripW, panel.top, panel.right, panel.bottom}),
-                                  D2D1_ANTIALIAS_MODE_ALIASED);
+    // A folding dock is smaller than what is on it. Swollen icons rise above it as long as it is as high as ever.
+    const bool folding = g.animateStart != 0;
+    const float roof = g.shownH == g.layout.height ? 0 : panel.top;
+    if (folding)
+        s.rt->PushAxisAlignedClip(ToWindow({panel.left + kGripW, roof, panel.right, panel.bottom}), D2D1_ANTIALIAS_MODE_ALIASED);
     const float left = ContentLeft(), top = kZoomRise + g.shownH - g.layout.height;
+    const int held = HeldPlace();
+    // What a place that has just come is short of.
+    auto lack = [&](const Segment& segment) {
+        return segment.grows && (held == kNone || segment.code != held) ? std::max(-RoomBefore(segment.code), 0.0f) : 0;
+    };
     // Open apps lie in a tray of their own.
     float trayStart = 0, trayEnd = 0;
     for (auto& segment : g.layout.segments) {
         if (segment.code > kOpen || !Exists(segment.code)) continue;
-        if (trayEnd == 0) trayStart = segment.x;
+        if (trayEnd == 0) trayStart = segment.x + lack(segment);
         trayEnd = segment.End();
     }
     if (trayEnd > 0) s.Fill(ToWindow({left + trayStart, top + 3, left + trayEnd, top + kBarHeight - 3}), 15, Ink(0.17f));
@@ -2543,7 +2613,8 @@ void DrawBar() {
         const D2D1_SIZE_F zoom{segment.zoom, segment.zoom};
         // One that something is about to be dropped into reaches out for it.
         const float lift = segment.code >= 0 && segment.code == g.drop ? 1.18f : 1.0f;
-        Matrix at = Matrix::Scale({lift, lift}, {kSlot / 2, kIconBottom - kApp / 2});
+        const float grown = std::max(1 - lack(segment) / kSlot, 0.01f), x = left + segment.x + lack(segment) / 2;
+        Matrix at = Matrix::Scale({lift * grown, lift * grown}, {kSlot / 2, kIconBottom - kApp / 2});
         if (Vertical()) {
             // An icon is drawn in a place kSlot wide and kBarHeight high; upright those trade places.
             constexpr float depth = kIconBottom - kApp / 2;
@@ -2551,15 +2622,14 @@ void DrawBar() {
             bool mirrored = g.side == Side::Left;
             float across = mirrored ? kBarHeight - depth : depth, fixed = mirrored ? kBarHeight - kIconBottom : kIconBottom;
             if (segment.grows) at = at * Matrix::Translation(across - kSlot / 2, kSlot / 2 - depth);
-            at = at * Matrix::Scale(zoom, {fixed, 0}) * Matrix::Translation(corner.left, left + segment.x);
+            at = at * Matrix::Scale(zoom, {fixed, 0}) * Matrix::Translation(corner.left, x);
         } else {
-            at = at * Matrix::Scale(zoom, {0, kIconBottom}) * Matrix::Translation(left + segment.x, top);
+            at = at * Matrix::Scale(zoom, {0, kIconBottom}) * Matrix::Translation(x, top);
         }
         s.rt->SetTransform(at);
         DrawSegment(segment);
     };
     // A folder being moved comes last, over the others. An app is off the dock, under the pointer.
-    const int held = HeldPlace();
     for (auto& segment : g.layout.segments)
         if (Exists(segment.code) && (held == kNone || segment.code != held)) draw(segment);
     if (g.reordering)
@@ -2567,7 +2637,7 @@ void DrawBar() {
             if (segment.code == held) draw(segment);
     s.rt->SetTransform(Matrix::Identity());
     for (auto& segment : g.layout.segments) {
-        const bool here = g.reordering || held == kNone || segment.code != held;
+        const bool here = (g.reordering || held == kNone || segment.code != held) && lack(segment) == 0;
         if ((segment.code >= 0 || segment.code <= kOpen) && Exists(segment.code) && here) {
             // One dot for a place that is open; among the open apps, one for every window up to three.
             const int dots = std::min(Count(WindowsAt(segment.code)), segment.code <= kOpen ? 3 : 1);
@@ -2575,7 +2645,7 @@ void DrawBar() {
                 DrawRunning(s, ToWindow(left + segment.Center() + (i - (dots - 1) / 2.0f) * 7, top + kIconBottom + 6));
         }
     }
-    if (moving) s.rt->PopAxisAlignedClip();
+    if (folding) s.rt->PopAxisAlignedClip();
     // Nothing may stick out onto a screen below, least of all while the dock slides away.
     const RECT part = s.End({g.barRect.left, g.barRect.top}, g.monitor);
     const float x = static_cast<float>(g.barRect.left - part.left), y = static_cast<float>(g.barRect.top - part.top);
@@ -2586,7 +2656,11 @@ void DrawBar() {
 }
 
 void PlaceBar() {
-    long length = std::lround((g.shown + 2 * kZoomPad) * g.scale), depth = std::lround((g.shownH + kZoomRise) * g.scale);
+    // Enough for icons to swell and make room, in steps so that the window seldom changes size.
+    float made = 0;
+    for (auto& segment : g.layout.segments) made += RoomBefore(segment.code);
+    g.margin = kZoomPad + std::ceil(std::max(made, 0.0f) / (2 * kSlot)) * kSlot;
+    long length = std::lround((g.shown + 2 * g.margin) * g.scale), depth = std::lround((g.shownH + kZoomRise) * g.scale);
     long away = std::lround(g.slide * (g.shownH * g.scale + 2 * kDockMargin * g.ui));
     g.dockCenter = Vertical() ? (g.monitor.top + g.monitor.bottom) / 2 : (g.monitor.left + g.monitor.right) / 2;
     long from = g.dockCenter - length / 2, to = from + length;
@@ -2601,45 +2675,29 @@ bool OutOfWay() {
     return (g.fullscreen || (g.mode == Mode::Hidden && !IsWindowVisible(g.settings.hwnd))) && !g.revealed;
 }
 
-// Moves the places on the dock apart where what is dragged would go, and together where it came from. True once done.
-// While the drag is over a place all stay where they are, or that place would dodge it.
+// Moves the places on the dock apart where what is dragged would go, and together everywhere else. True once done.
 bool MakeRoom() {
-    if (g.drop != kNone) return true;
-    if (GetTickCount64() < g.roomAt) return false;
     const int held = HeldPlace();
-    g.rooms.resize(g.groups.size() + 1);
     bool done = true;
-    for (int i = 0; i < Count(g.rooms); i++) {
-        const float wanted = i == g.dropGap ? 1.0f : 0.0f;
-        done = Ease(g.rooms[i], i == held ? wanted - 1 : wanted) && done;
-    }
-    DrawBar();
+    auto ease = [&](float& room, bool gap, bool hole = false) {
+        done = Ease(room, (gap ? kSlot : 0) - (hole ? kSlot : 0), 0.5f) && done;
+    };
+    for (int i = 0; i < Count(g.groups); i++) ease(g.groups[i].room, i == g.roomGap, i == held);
+    ease(g.plusRoom, g.roomGap == Count(g.groups));
+    for (auto& app : g.openApps) ease(app.room, false);
+    ease(g.endRoom, false);
+    PlaceBar();
     return done;
-}
-
-// Something is about to be taken from one place on the dock, or put in another, or both. Carries over what room there
-// was, so that nothing jumps.
-void TakeRoom(int from, int to) {
-    auto& rooms = g.rooms;
-    rooms.resize(g.groups.size() + 1);
-    if (from >= 0) {
-        const float hole = rooms[from] + 1;
-        rooms.erase(rooms.begin() + from);
-        rooms[from] += hole;
-    }
-    if (to >= 0) {
-        rooms.insert(rooms.begin() + to, rooms[to] - 1);
-        rooms[to + 1] = 0;
-    }
-    const float wider = ((to >= 0 ? 1 : 0) - (from >= 0 ? 1 : 0)) * kSlot;
-    g.shown += wider;
-    g.target.width += wider;
-    SetTimer(g.bar.hwnd, kTimerRoom, 10, nullptr);
 }
 
 void StepRoom() {
     const bool dock = MakeRoom(), folder = GlideItems();
     if (dock && folder) KillTimer(g.bar.hwnd, kTimerRoom);
+}
+
+// Windows keeps timers waiting while the mouse moves, and does without them while it has a drag in hand.
+void RunTimers() {
+    for (MSG timer; PeekMessageW(&timer, g.bar.hwnd, WM_TIMER, WM_TIMER, PM_REMOVE);) DispatchMessageW(&timer);
 }
 
 void StepSlide() {
@@ -2660,19 +2718,17 @@ void StepZoom() {
 }
 
 void SetTarget(const Layout& next) {
-    bool visible = IsWindowVisible(g.bar.hwnd);
-    if (visible && next.level == g.target.level && next.width == g.target.width) {
-        if (g.shown == next.width) g.layout = next;  // Sections may shift without a width change.
-        return;
-    }
+    const bool folds = next.level != g.target.level;
     g.target = next;
-    if (!visible || !Animated() || (g.shown == next.width && g.shownH == next.height)) {
+    if (!IsWindowVisible(g.bar.hwnd) || !Animated() || (!folds && !g.animateStart)) {
         KillTimer(g.bar.hwnd, kTimerAnimate);
+        g.animateStart = 0;
         g.layout = next;
         g.shown = next.width;
         g.shownH = next.height;
         return;
     }
+    if (!folds) return;
     if (next.width > g.layout.width) g.layout = next;
     g.fromW = g.shown;
     g.fromH = g.shownH;
@@ -2686,6 +2742,7 @@ void Animate() {
     g.shownH = g.fromH + (g.target.height - g.fromH) * eased;
     if (progress >= 1) {
         KillTimer(g.bar.hwnd, kTimerAnimate);
+        g.animateStart = 0;
         g.layout = g.target;
         g.shown = g.target.width;
         g.shownH = g.target.height;
@@ -3065,8 +3122,8 @@ std::pair<int, int> DropAt(float along) {
             if (along < place.End()) return {kNone, held};
             continue;
         }
-        // The middle of a place drops into it, its sides drop beside it. Of a folder that is all of the icon.
-        const float side = (g.groups[code].single ? 0.25f : kTile.left / kSlot) * (place.End() - place.x);
+        // The middle of a place drops into it, its sides drop beside it.
+        const float side = 0.3f * (place.End() - place.x);
         if (along < place.x + side) return {kNone, held >= 0 && code == held + 1 ? held : code};
         if (along < place.End() - side) return {code, kNone};
     }
@@ -3137,15 +3194,12 @@ public:
         } else if (gap == kNone) {
             // Dropping one app on another makes a folder of the two.
             bool fresh = target == kPlus || g.groups[target].single;
-            if (target == kPlus) TakeRoom(kNone, Count(g.groups));
             int group = target == kPlus ? NewGroup() : fresh ? FolderFrom(target) : target;
             if (group < 0) return S_OK;
             directory = g.groups[group].path;
             index = Count(g.groups[group].items);
             if (fresh) g.nameNext = directory;
         }
-        const int held = HeldPlace();
-        TakeRoom(held, held >= 0 && gap > held ? gap - 1 : gap);
         if (!g.dragged.empty()) MoveItem(g.dragged, directory, index);
         else AddItems(items.Get(), directory, index);
         // Once the drag is over, so that the name box can take the focus.
@@ -3164,7 +3218,7 @@ private:
             if (g.drop == target && g.dropGap == gap) return;
             g.drop = target;
             g.dropGap = gap;
-            g.roomAt = GetTickCount64() + kRoomDelay;  // Passing over leaves everything where it is.
+            if (target == kNone) g.roomGap = gap;  // Otherwise the target would dodge what is about to be dropped into it.
             DrawBar();
         }
         SetTimer(g.bar.hwnd, kTimerRoom, 10, nullptr);
@@ -3802,7 +3856,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         OpenSettings(g.page);
         return 0;
     case kMsgTick:
-        for (MSG timer; PeekMessageW(&timer, nullptr, WM_TIMER, WM_TIMER, PM_REMOVE);) DispatchMessageW(&timer);
+        RunTimers();
         g.ticking = false;
         return 0;
     case WM_MEASUREITEM:
@@ -3851,7 +3905,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
             g.tracking = TrackMouseEvent(&track);
         }
-        if (g.press != kNone && Dragging(g.pressAt, at)) {
+        if (g.press != kNone && Dragging(g.pressAt, cursor)) {
             ZoomTo(0);
             const int press = g.press;
             auto place = std::ranges::find(g.layout.segments, press, &Segment::code);
@@ -3889,9 +3943,13 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
             g.pointer = FromWindow(at).x - ContentLeft();
             const float middle = g.pointer - g.grip + kSlot / 2;
             const int to = std::clamp(static_cast<int>((middle - first->start) / kSlot), 0, Count(g.groups) - 1);
-            g.dropGap = to > g.press ? to + 1 : to;
-            SetTimer(hwnd, kTimerRoom, 10, nullptr);
+            const int gap = to > g.press ? to + 1 : to;
+            if (std::exchange(g.dropGap, gap) != gap) {
+                g.roomGap = gap;
+                SetTimer(hwnd, kTimerRoom, 10, nullptr);
+            }
             DrawBar();
+            RunTimers();
             return 0;
         }
         {
@@ -3910,7 +3968,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         return 0;
     case WM_LBUTTONDOWN:
         g.press = BarHit(at);
-        g.pressAt = at;
+        g.pressAt = cursor;
         g.pressedOpen = g.press >= 0 && g.press == g.popupGroup;
         ClosePopup();
         SetCapture(hwnd);
@@ -3920,11 +3978,12 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         bool moved = g.reordering, resized = g.resizing;
         ReleaseCapture();
         if (moved) {
+            const auto rooms = RoomsOf(g.groups);
             const auto from = g.groups.begin() + press, to = g.groups.begin() + gap;
-            TakeRoom(press, gap > press ? gap - 1 : gap);
             if (gap > press) std::rotate(from, from + 1, to);
             else std::rotate(to, from, from + 1);
-            DrawBar();
+            CarryRooms(rooms, g.groups, g.plusRoom, rooms[press].first);
+            PlaceBar();
             WriteOrder(g.root, FileNames(g.groups));
         } else if (resized) {
             SaveDockSize();
@@ -3938,7 +3997,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         g.press = kNone;
         g.resizing = false;
         if (std::exchange(g.reordering, false)) {
-            g.dropGap = kNone;
+            g.dropGap = g.roomGap = kNone;
             SetTimer(hwnd, kTimerRoom, 10, nullptr);
         }
         return 0;
