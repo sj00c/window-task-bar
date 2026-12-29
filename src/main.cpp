@@ -22,17 +22,22 @@
 #include <wincodec.h>
 #include <windows.graphics.effects.interop.h>
 #include <windows.ui.composition.interop.h>
+#include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Graphics.Effects.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Composition.Desktop.h>
+#include <winrt/Windows.UI.Notifications.h>
+#include <winrt/Windows.UI.Notifications.Management.h>
 #include <wrl/client.h>
 #include <initguid.h>
 #include <propkey.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <deque>
 #include <filesystem>
@@ -56,6 +61,7 @@ using Microsoft::WRL::ComPtr;
 namespace fs = std::filesystem;
 namespace composition = winrt::Windows::UI::Composition;
 namespace effects = winrt::Windows::Graphics::Effects;
+namespace notifications = winrt::Windows::UI::Notifications;
 
 namespace {
 
@@ -65,8 +71,9 @@ constexpr UINT kMsgAppBar = WM_APP + 3;
 constexpr UINT kMsgNameFolder = WM_APP + 4;
 constexpr UINT kMsgSettings = WM_APP + 5;
 constexpr UINT_PTR kTimerReload = 1, kTimerAnimate = 2, kTimerShrink = 3, kTimerIme = 4, kTimerTray = 5, kTimerZoom = 6;
-constexpr UINT_PTR kTimerEdge = 7, kTimerSlide = 8;
-constexpr UINT kEdgeInterval = 100;
+constexpr UINT_PTR kTimerEdge = 7, kTimerSlide = 8, kTimerSpring = 9;
+constexpr UINT kEdgeInterval = 100, kSpringDelay = 600;
+const UINT kMsgDragImage = RegisterWindowMessageW(DI_GETDRAGIMAGE);
 constexpr wchar_t kBarClass[] = L"TaskDeckBar";
 constexpr wchar_t kPopupClass[] = L"TaskDeckPopup";
 constexpr wchar_t kEditorClass[] = L"TaskDeckEditor";
@@ -120,6 +127,11 @@ constexpr std::array<int, 12> kPalette{0x0A84FF, 0xFF9500, 0x30B94E, 0xAF52DE, 0
 
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
+struct Alert {
+    std::wstring app;  // Application ID.
+    winrt::Windows::Foundation::DateTime time;
+};
+
 struct Sample {
     double cpu = -1, ghz = 0;
     double ramUsed = 0, ramTotal = 0;
@@ -127,6 +139,8 @@ struct Sample {
     double gpuLoad = 0;
     unsigned gpuTemp = 0;                // Zero when unknown.
     double vramUsed = 0, vramTotal = 0;  // The total is zero when there is no memory of its own.
+    std::vector<Alert> alerts;           // What is in the notification center.
+    bool alertsAllowed = true;
 };
 
 struct Item {
@@ -146,7 +160,7 @@ struct AppWindow {
 };
 
 struct OpenApp {
-    std::wstring key, name;
+    std::wstring key, name, id;
     std::wstring launch;    // What to run for another one.
     std::wstring iconFile;
     int iconIndex = 0;
@@ -410,11 +424,19 @@ private:
     SIZE size_{};
 };
 
+// An icon on its way under the pointer, held at the point where it was picked up.
+struct Held {
+    Surface* surface = nullptr;
+    ComPtr<ID2D1Bitmap> icon;
+    SIZE size{};
+    POINT grip{};
+};
+
 struct App {
     HINSTANCE instance = nullptr;
     fs::path root;
     Surface bar, popup, tip, menu, settings;
-    ComPtr<IDWriteTextFormat> title, heading, caption, hint, row, body, strong, figure, note, glyph;
+    ComPtr<IDWriteTextFormat> title, heading, caption, hint, row, body, strong, figure, note, badge, glyph;
     ComPtr<ID2D1StrokeStyle> round;
 
     std::vector<Group> groups;
@@ -453,6 +475,7 @@ struct App {
     float clear = kClear;  // How much of what is behind shines through the blurred panels.
     winrt::Windows::System::DispatcherQueueController queue{nullptr};  // The compositor needs one on this thread.
     float zoom = 0, zoomTo = 0, pointer = 0;
+    float grip = 0;     // Where the folder being moved along the dock is held, from its left.
     fs::path nameNext;  // Folder just made by dropping, about to be named.
     bool tracking = false, pressedOpen = false, reordering = false;
 
@@ -461,7 +484,9 @@ struct App {
     int popupHover = kNone, popupPress = kNone, popupDrop = kNone;
     POINT popupPressAt{}, popupPos{};
     SIZE popupSize{};
-    fs::path dragged;  // Shortcut being dragged out of the popup or off the dock.
+    bool sprung = false;  // Opened by a drag, and closes with it.
+    fs::path dragged;     // Shortcut being dragged out of the popup or off the dock.
+    Held held;
 
     std::deque<MenuEntry> entries;  // Of the open menu, which points at them.
 
@@ -481,6 +506,9 @@ struct App {
     HBRUSH editBrush = nullptr;
     bool editing = false;
     std::function<void(std::wstring)> commit;  // Empty while the editor is the search box.
+
+    std::atomic<bool> badges = true;
+    std::map<std::wstring, winrt::Windows::Foundation::DateTime> seen;  // When apps were last in use, by ID.
 
     std::mutex lock;
     Sample pending;  // Guarded by lock.
@@ -717,6 +745,23 @@ private:
     PDH_HCOUNTER engines_ = nullptr, usage_ = nullptr;
 };
 
+// Only which app a notification is from and when it came. Windows tells just packaged programs of changes, so this
+// has to be asked for.
+void ReadAlerts(Sample& out) {
+    using notifications::Management::UserNotificationListener;
+    using notifications::Management::UserNotificationListenerAccessStatus;
+    try {
+        const auto listener = UserNotificationListener::Current();
+        out.alertsAllowed = listener.GetAccessStatus() == UserNotificationListenerAccessStatus::Allowed;
+        if (!out.alertsAllowed) return;
+        const auto asked = listener.GetNotificationsAsync(notifications::NotificationKinds::Toast);
+        if (asked.wait_for(std::chrono::seconds(2)) != winrt::Windows::Foundation::AsyncStatus::Completed) return;
+        for (const auto& each : asked.GetResults())
+            if (const auto app = each.AppInfo()) out.alerts.push_back({app.AppUserModelId().c_str(), each.CreationTime()});
+    } catch (const winrt::hresult_error&) {
+    }
+}
+
 void SampleLoop(HWND bar, HANDLE stop) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     {
@@ -739,6 +784,7 @@ void SampleLoop(HWND bar, HANDLE stop) {
             GlobalMemoryStatusEx(&memory);
             next.ramTotal = memory.ullTotalPhys / kGiB;
             next.ramUsed = (memory.ullTotalPhys - memory.ullAvailPhys) / kGiB;
+            if (g.badges) ReadAlerts(next);
             {
                 std::scoped_lock hold(g.lock);
                 g.pending = next;
@@ -1241,6 +1287,9 @@ bool Covered() {
     return covered;
 }
 
+// Web apps run in the browser's own process; only their IDs tell them apart from it.
+bool IsWebApp(const std::wstring& id) { return id.find(L"_crx_") != std::wstring::npos; }
+
 Item* FindItem(const AppWindow& window) {
     auto find = [](auto matches) -> Item* {
         for (auto& group : g.groups)
@@ -1250,13 +1299,33 @@ Item* FindItem(const AppWindow& window) {
     };
     if (!window.id.empty())
         if (Item* item = find([&](Item& i) { return !_wcsicmp(i.id.c_str(), window.id.c_str()); })) return item;
-    // Web apps run in the browser's own process; only their IDs tell them apart from it.
-    auto isWebApp = [](const std::wstring& id) { return id.find(L"_crx_") != std::wstring::npos; };
-    if (isWebApp(window.id) || window.exe.empty()) return nullptr;
+    if (IsWebApp(window.id) || window.exe.empty()) return nullptr;
     const wchar_t* name = PathFindFileNameW(window.exe.c_str());
     return find([&](Item& i) {
-        return !i.exe.empty() && !isWebApp(i.id) && !_wcsicmp(PathFindFileNameW(i.exe.c_str()), name);
+        return !i.exe.empty() && !IsWebApp(i.id) && !_wcsicmp(PathFindFileNameW(i.exe.c_str()), name);
     });
+}
+
+const std::wstring& IdOf(const AppWindow& window, const Item* item) {
+    return item && !item->id.empty() ? item->id : window.id;
+}
+
+// What came before or while an app was in use needs no badge.
+void NoteFront() {
+    const auto window = Identify(GetForegroundWindow());
+    if (const auto& id = IdOf(window, FindItem(window)); !id.empty()) g.seen[id] = winrt::clock::now();
+}
+
+// How many notifications wait for the app with this ID. Browsers add the profile to the ID of a window.
+int Alerts(const std::wstring& id) {
+    if (id.empty() || !g.badges) return 0;
+    const auto seen = g.seen.find(id);
+    return static_cast<int>(std::ranges::count_if(g.sample.alerts, [&](const Alert& alert) {
+        const auto& app = alert.app;
+        const bool profile = id.size() > app.size() && id[app.size()] == L'.' && !IsWebApp(id);
+        if (_wcsnicmp(id.c_str(), app.c_str(), profile ? app.size() : std::max(id.size(), app.size()))) return false;
+        return !app.empty() && (seen == g.seen.end() || alert.time > seen->second);
+    }));
 }
 
 void UpdateWindows() {
@@ -1268,6 +1337,7 @@ void UpdateWindows() {
     for (auto& window : AppWindows()) {
         Item* item = FindItem(window);
         if (item) item->windows.push_back(window.hwnd);
+        if (item && item->id.empty()) item->id = window.id;
         if (window.hwnd == front) g.front = front;
         const std::wstring key = item ? item->path.wstring() : window.id.empty() ? window.exe : window.id;
         if (key.empty()) continue;
@@ -1275,6 +1345,7 @@ void UpdateWindows() {
         if (app == g.openApps.end()) {
             OpenApp added;
             added.key = key;
+            added.id = IdOf(window, item);
             if (item) {
                 added.kept = true;
                 added.name = item->name;
@@ -1329,6 +1400,18 @@ void CloseWindows(const std::vector<HWND>& windows) {
 
 void DrawRunning(Surface& s, D2D1_POINT_2F at) { s.Fill({at.x - 2, at.y - 2, at.x + 2, at.y + 2}, 2, Ink(0.8f)); }
 
+// The number of waiting notifications, on the top right corner of an icon.
+void DrawBadge(Surface& s, D2D1_POINT_2F corner, int count) {
+    if (count == 0) return;
+    const auto text = count > 99 ? std::wstring(L"99+") : std::to_wstring(count);
+    const float width = 12 + Count(text) * 6.0f;
+    const D2D1_RECT_F r{corner.x + 6 - width, corner.y - 6, corner.x + 6, corner.y + 12};
+    s.Fill(r, 9, Tint(kAlert));
+    const auto shade = std::exchange(s.shade, D2D1_COLOR_F{});
+    s.Text(text, g.badge.Get(), r, D2D1::ColorF(0xFFFFFF));
+    s.shade = shade;
+}
+
 // ---------------------------------------------------------------- popup
 
 D2D1_RECT_F PopupCell(int index) {
@@ -1337,37 +1420,52 @@ D2D1_RECT_F PopupCell(int index) {
     return {x, y, x + kCellW, y + kCellH};
 }
 
+D2D1_RECT_F CellIcon(int index) {
+    const auto cell = PopupCell(index);
+    const float x = cell.left + (kCellW - kIcon) / 2, y = cell.top + 9;
+    return {x, y, x + kIcon, y + kIcon};
+}
+
 const Item* FindAdded(const Group& group, const PickerApp& app) {
     auto item = std::ranges::find(group.items, CleanName(app.name), &Item::name);
     return item == group.items.end() ? nullptr : &*item;
 }
 
+// The item of a folder that is being dragged, if it is one of them.
+int HeldIn(const Group& group) {
+    auto item = std::ranges::find(group.items, g.dragged, &Item::path);
+    return item == group.items.end() ? kNone : static_cast<int>(item - group.items.begin());
+}
+
 void DrawFolder(const Group& group) {
     auto& s = g.popup;
-    int count = Count(group.items);
+    const int count = Count(group.items), held = HeldIn(group), drop = g.popupDrop;
+    auto mark = [&](const D2D1_RECT_F& cell) {
+        s.Fill({cell.left + 3, cell.top + 2, cell.right - 3, cell.bottom - 2}, 12, Ink(0.10f));
+    };
+    if (drop >= 0) mark(PopupCell(drop));
     for (int i = 0; i <= count; i++) {
-        auto cell = PopupCell(i);
-        bool add = i == count;
-        if (g.popupHover == (add ? kPlus : i))
-            s.Fill({cell.left + 3, cell.top + 2, cell.right - 3, cell.bottom - 2}, 12, Ink(0.10f));
-        float x = cell.left + (kCellW - kIcon) / 2, y = cell.top + 9;
-        if (add) {
-            s.Fill({x + 4, y + 4, x + kIcon - 4, y + kIcon - 4}, 11, Ink(0.08f));
-            s.Plus(x + kIcon / 2, y + kIcon / 2, 8, Ink(0.6f));
-        } else if (auto& icon = group.items[i].big) {
-            s.rt->DrawBitmap(icon.Get(), D2D1::RectF(x, y, x + kIcon, y + kIcon),
-                             group.items[i].path == g.dragged ? 0.35f : 1.0f);
+        const bool add = i == count;
+        int place = i;
+        if (drop >= 0) {
+            // The others make room where the dragged one would go.
+            if (i == held || (add && held < 0)) continue;
+            if (held >= 0 && i > held) place--;
+            if (place >= drop) place++;
         }
+        const auto cell = PopupCell(place), icon = CellIcon(place);
+        if (g.popupHover == (add ? kPlus : i)) mark(cell);
         s.Text(add ? L"앱 추가" : group.items[i].name, g.caption.Get(),
-               {cell.left + 6, y + kIcon + 11, cell.right - 6, cell.bottom - 4}, Ink(add ? 0.6f : 0.92f));
-        if (!add && !group.items[i].windows.empty()) DrawRunning(s, {(cell.left + cell.right) / 2, y + kIcon + 6});
-    }
-    if (g.popupDrop >= 0) {
-        // Dropping after the last item of a row marks that item's right side, not the next row.
-        bool wrap = g.popupDrop > 0 && g.popupDrop % g.popupColumns == 0;
-        auto cell = PopupCell(wrap ? g.popupDrop - 1 : g.popupDrop);
-        float x = wrap ? cell.right : cell.left;
-        s.Fill({x - 1.5f, cell.top + 8, x + 1.5f, cell.bottom - 8}, 1.5f, Tint(kAccent));
+               {cell.left + 6, icon.bottom + 11, cell.right - 6, cell.bottom - 4}, Ink(add ? 0.6f : 0.92f));
+        if (add) {
+            s.Fill({icon.left + 4, icon.top + 4, icon.right - 4, icon.bottom - 4}, 11, Ink(0.08f));
+            s.Plus((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2, 8, Ink(0.6f));
+            continue;
+        }
+        const auto& item = group.items[i];
+        if (item.big) s.rt->DrawBitmap(item.big.Get(), icon, i == held ? 0.35f : 1.0f);
+        if (!item.windows.empty()) DrawRunning(s, {(cell.left + cell.right) / 2, icon.bottom + 6});
+        DrawBadge(s, {icon.right, icon.top}, Alerts(item.id));
     }
 }
 
@@ -1490,6 +1588,7 @@ void BeginEdit(D2D1_RECT_F r, const std::wstring& text, std::function<void(std::
 void ClosePopup() {
     if (g.popupGroup < 0) return;
     g.popupGroup = kNone;
+    g.sprung = false;
     EndEdit(false, false);
     g.view = View::Folder;
     g.apps.clear();
@@ -1498,15 +1597,18 @@ void ClosePopup() {
     PostMessageW(g.bar.hwnd, kMsgRefresh, 0, 0);
 }
 
-void OpenPopup(int index) {
+void OpenPopup(int index, bool sprung = false) {
     ClosePopup();
     g.popupGroup = index;
+    g.sprung = sprung;
     g.popupHover = g.popupPress = g.popupDrop = kNone;
     g.zoom = g.zoomTo = 0;
     LayoutPopup();
     DrawPopup();
-    SetWindowPos(g.popup.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    SetForegroundWindow(g.popup.hwnd);
+    // The program something is dragged from stays the active one, and the picture of that, over the dock, in front.
+    SetWindowPos(g.popup.hwnd, sprung ? g.bar.hwnd : HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (sprung ? SWP_NOACTIVATE : 0));
+    if (!sprung) SetForegroundWindow(g.popup.hwnd);
     PostMessageW(g.bar.hwnd, kMsgRefresh, 0, 0);
 }
 
@@ -1769,17 +1871,50 @@ void ItemMenu(int index) {
     }
 }
 
+// Picks up an icon of a surface where the pointer has it.
+void Hold(Surface& surface, ComPtr<ID2D1Bitmap> icon, const D2D1_RECT_F& area, float scale, POINT at) {
+    const SIZE size{std::lround((area.right - area.left) * scale), std::lround((area.bottom - area.top) * scale)};
+    g.held = {&surface, std::move(icon), size,
+              {std::clamp(at.x - std::lround(area.left * scale), 0l, size.cx),
+               std::clamp(at.y - std::lround(area.top * scale), 0l, size.cy)}};
+}
+
+// Windows asks the window a drag starts from for the picture to show under the pointer.
+LRESULT GiveDragImage(SHDRAGIMAGE& image) {
+    const auto& [surface, icon, size, grip] = g.held;
+    if (!icon) return FALSE;
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB};
+    HDC dc = CreateCompatibleDC(nullptr);
+    BYTE* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, reinterpret_cast<void**>(&bits), nullptr, 0);
+    HGDIOBJ before = SelectObject(dc, bitmap);
+    surface->Begin(dc, {0, 0, size.cx, size.cy}, 1);
+    surface->rt->Clear(D2D1::ColorF(0, 0.0f));
+    surface->rt->DrawBitmap(icon.Get(), D2D1::RectF(0, 0, static_cast<float>(size.cx), static_cast<float>(size.cy)));
+    surface->rt->EndDraw();
+    SelectObject(dc, before);
+    DeleteDC(dc);
+    // It wants colors that are not yet multiplied by how opaque they are.
+    for (BYTE *pixel = bits, *end = bits + 4ll * size.cx * size.cy; pixel != end; pixel += 4)
+        for (int i = 0; i < 3 && pixel[3]; i++) pixel[i] = static_cast<BYTE>(std::min(255, pixel[i] * 255 / pixel[3]));
+    image = {size, grip, bitmap, CLR_NONE};
+    return TRUE;
+}
+
 void Drag(HWND from, IShellItem* item, DWORD allowed) {
     ComPtr<IDataObject> data;
     DWORD effect = 0;
+    g.hover = kNone;
     if (item && SUCCEEDED(item->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data))))
         SHDoDragDrop(from, data.Get(), nullptr, allowed, &effect);
+    g.held = {};
 }
 
 // Drags a shortcut out of the popup or off the dock.
 void DragShortcut(HWND from, const fs::path& path) {
     g.dragged = path;
-    g.hover = g.popupHover = g.popupPress = kNone;
+    g.popupHover = g.popupPress = kNone;
     if (g.popupGroup >= 0) DrawPopup();
     Drag(from, ShellItem(g.dragged).Get(), DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK);
     g.dragged.clear();
@@ -1810,6 +1945,7 @@ bool Dragging(POINT from, POINT to) {
 LRESULT CALLBACK PopupProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     POINT at{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
     auto hit = [&] { return PopupHit(at.x / g.ui, at.y / g.ui); };
+    if (message == kMsgDragImage) return GiveDragImage(*reinterpret_cast<SHDRAGIMAGE*>(lparam));
     switch (message) {
     case WM_WINDOWPOSCHANGED:
         g.popup.behind.Follow(g.blur);
@@ -1835,7 +1971,9 @@ LRESULT CALLBACK PopupProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
     case WM_MOUSEMOVE: {
         if (g.popupGroup < 0) return 0;
         if ((wparam & MK_LBUTTON) && g.view == View::Folder && g.popupPress >= 0 && Dragging(g.popupPressAt, at)) {
-            DragShortcut(hwnd, g.groups[g.popupGroup].items[g.popupPress].path);
+            const auto& item = g.groups[g.popupGroup].items[g.popupPress];
+            Hold(g.popup, item.big, CellIcon(g.popupPress), g.ui, at);
+            DragShortcut(hwnd, item.path);
             return 0;
         }
         if (int now = hit(); now != g.popupHover) {
@@ -1982,6 +2120,12 @@ void Arrange(Layout& layout) {
         x += segment.width * segment.zoom;
     }
     for (auto& segment : layout.segments) segment.x += anchor - moved;
+    if (!g.reordering) return;
+    // A folder being moved stays under the pointer while the others give way.
+    auto held = std::ranges::find(layout.segments, g.press, &Segment::code);
+    if (held == layout.segments.end()) return;
+    const float begin = held->start - g.press * kSlot;
+    held->x = std::clamp(g.pointer - g.grip, begin, begin + (Count(g.groups) - 1) * kSlot);
 }
 
 Layout ChooseLayout(float available) {
@@ -2012,6 +2156,13 @@ D2D1_POINT_2F ToWindow(float along, float depth) {
 D2D1_RECT_F ToWindow(const D2D1_RECT_F& r) {
     auto a = ToWindow(r.left, r.top), b = ToWindow(r.right, r.bottom);
     return {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)};
+}
+
+// Where the icon of a place is drawn.
+D2D1_RECT_F IconArea(const Segment& place) {
+    const float middle = ContentLeft() + place.Center(), reach = kApp * place.zoom / 2;
+    const float bottom = kZoomRise + g.shownH - g.layout.height + kIconBottom;
+    return ToWindow({middle - reach, bottom - 2 * reach, middle + reach, bottom});
 }
 
 D2D1_POINT_2F FromWindow(POINT at) {
@@ -2111,6 +2262,7 @@ void DrawPlus(float x, float y) {
 
 constexpr D2D1_RECT_F kTile{(kSlot - kApp) / 2, kIconBottom - kApp, (kSlot + kApp) / 2, kIconBottom};
 constexpr float kTileRadius = 11;
+constexpr D2D1_POINT_2F kTileCorner{kTile.right, kTile.top};
 
 void DrawPlace(int index, bool zoomed) {
     auto& s = g.bar;
@@ -2135,12 +2287,16 @@ void DrawPlace(int index, bool zoomed) {
         s.brush->SetColor(Ink(0.95f));
         s.rt->DrawRoundedRectangle({kTile, kTileRadius, kTileRadius}, s.brush.Get(), 2.5f);
     }
+    int alerts = 0;
+    for (auto& item : group.items) alerts += Alerts(item.id);
+    DrawBadge(s, kTileCorner, alerts);
 }
 
 void DrawOpenApp(const OpenApp& app, bool zoomed) {
     if (std::ranges::count(app.windows, g.front))
         g.bar.Fill({kTile.left - 4, kTile.top - 3, kTile.right + 4, kTile.bottom + 3}, kTileRadius + 2, Ink(0.24f));
     if (auto& icon = zoomed ? app.zoomed : app.icon) g.bar.rt->DrawBitmap(icon.Get(), kTile);
+    DrawBadge(g.bar, kTileCorner, Alerts(app.id));
 }
 
 void DrawClock() {
@@ -2217,7 +2373,11 @@ std::vector<HWND> WindowsAt(int code) {
 
 std::wstring TipText(int code) {
     if (!Exists(code)) return {};
-    if (code >= 0) return g.groups[code].name;
+    if (code >= 0) {
+        const auto& group = g.groups[code];
+        if (code != g.drop) return group.name;
+        return group.single ? L"새 폴더로 묶기" : std::format(L"{}에 넣기", group.name);
+    }
     if (code <= kOpen) {
         const auto& app = g.openApps[kOpen - code];
         std::wstring text = app.name;
@@ -2247,8 +2407,9 @@ std::wstring TipText(int code) {
 
 // What is under the pointer, floating beside it.
 void UpdateTip() {
-    auto name = TipText(g.hover);
-    auto place = std::ranges::find(g.layout.segments, g.hover, &Segment::code);
+    const int code = g.drop != kNone ? g.drop : g.hover;
+    auto name = TipText(code);
+    auto place = std::ranges::find(g.layout.segments, code, &Segment::code);
     if (name.empty() || g.popupGroup >= 0 || g.menuOpen || g.reordering || place == g.layout.segments.end()) {
         ShowWindow(g.tip.hwnd, SW_HIDE);
         return;
@@ -2308,22 +2469,29 @@ void DrawBar() {
     if (trayEnd > 0) s.Fill(ToWindow({left + trayStart, top + 3, left + trayEnd, top + kBarHeight - 3}), 15, Ink(0.17f));
 
     using Matrix = D2D1::Matrix3x2F;
-    for (auto& segment : g.layout.segments) {
-        if (!Exists(segment.code)) continue;
+    auto draw = [&](const Segment& segment) {
         const D2D1_SIZE_F zoom{segment.zoom, segment.zoom};
+        // One that something is about to be dropped into reaches out for it.
+        const float lift = segment.code >= 0 && segment.code == g.drop ? 1.18f : 1.0f;
+        Matrix at = Matrix::Scale({lift, lift}, {kSlot / 2, kIconBottom - kApp / 2});
         if (Vertical()) {
             // An icon is drawn in a place kSlot wide and kBarHeight high; upright those trade places.
             constexpr float depth = kIconBottom - kApp / 2;
             auto corner = ToWindow({0, top, 0, top + g.layout.height});
             bool mirrored = g.side == Side::Left;
             float across = mirrored ? kBarHeight - depth : depth, fixed = mirrored ? kBarHeight - kIconBottom : kIconBottom;
-            s.rt->SetTransform((segment.grows ? Matrix::Translation(across - kSlot / 2, kSlot / 2 - depth) : Matrix::Identity()) *
-                               Matrix::Scale(zoom, {fixed, 0}) * Matrix::Translation(corner.left, left + segment.x));
+            if (segment.grows) at = at * Matrix::Translation(across - kSlot / 2, kSlot / 2 - depth);
+            at = at * Matrix::Scale(zoom, {fixed, 0}) * Matrix::Translation(corner.left, left + segment.x);
         } else {
-            s.rt->SetTransform(Matrix::Scale(zoom, {0, kIconBottom}) * Matrix::Translation(left + segment.x, top));
+            at = at * Matrix::Scale(zoom, {0, kIconBottom}) * Matrix::Translation(left + segment.x, top);
         }
+        s.rt->SetTransform(at);
         DrawSegment(segment);
-    }
+    };
+    // The one being moved comes last, over the others.
+    for (bool held : {false, true})
+        for (auto& segment : g.layout.segments)
+            if (Exists(segment.code) && (g.reordering && segment.code == g.press) == held) draw(segment);
     s.rt->SetTransform(Matrix::Identity());
     for (auto& segment : g.layout.segments) {
         if ((segment.code >= 0 || segment.code <= kOpen) && Exists(segment.code)) {
@@ -2612,6 +2780,13 @@ bool Playing() {
     return SUCCEEDED(SHQueryUserNotificationState(&state)) && state == QUNS_RUNNING_D3D_FULL_SCREEN;
 }
 
+// Whether something is being dragged from one window to another, for which Windows lends the source a window.
+bool DragUnderway() {
+    GUITHREADINFO info{sizeof(info)};
+    wchar_t name[32]{};
+    return GetGUIThreadInfo(0, &info) && GetClassNameW(info.hwndCapture, name, 32) && !wcscmp(name, L"CLIPBRDWNDCLASS");
+}
+
 // Slides the dock in when the pointer rests on its edge of the screen, and out after it has left.
 void WatchEdge() {
     POINT cursor;
@@ -2621,7 +2796,9 @@ void WatchEdge() {
         case Side::Bottom: edge = cursor.y >= g.monitor.bottom - 2; break;
         case Side::Left: edge = cursor.x < g.monitor.left + 2; break;
         // Scroll bars are at the right edge, and dragging one is not reaching for the dock.
-        case Side::Right: edge = cursor.x >= g.monitor.right - 2 && GetAsyncKeyState(VK_LBUTTON) >= 0; break;
+        case Side::Right:
+            edge = cursor.x >= g.monitor.right - 2 && (GetAsyncKeyState(VK_LBUTTON) >= 0 || DragUnderway());
+            break;
     }
     bool busy = g.popupGroup >= 0 || g.menuOpen || !g.dragged.empty() || GetCapture() == g.bar.hwnd;
     bool change = g.revealed ? !edge && !busy && !PtInRect(&g.barRect, cursor) : edge && !(g.fullscreen && Playing());
@@ -2771,6 +2948,17 @@ ComPtr<IShellItemArray> DroppedItems(IDataObject* data) {
     return items;
 }
 
+// A drag that rests on a folder opens it, so that the place in there can be chosen. It closes soon after the drag has
+// left it or ended.
+void Spring() {
+    KillTimer(g.bar.hwnd, kTimerSpring);
+    if (g.drop >= 0 && Exists(g.drop) && !g.groups[g.drop].single) {
+        if (g.drop != g.popupGroup) OpenPopup(g.drop, true);
+    } else if (g.sprung && g.popupDrop == kNone) {
+        ClosePopup();
+    }
+}
+
 // Accepts files and apps from other windows, and shortcuts dragged out of the popup or off the dock.
 class DropTarget final : public IDropTarget {
 public:
@@ -2817,8 +3005,10 @@ public:
         fs::path directory = g.root;
         int index = gap;
         if (OnPopup()) {
-            directory = g.groups[g.popupGroup].path;
-            index = target;
+            const auto& group = g.groups[g.popupGroup];
+            const int held = HeldIn(group);
+            directory = group.path;
+            index = held >= 0 && held < target ? target + 1 : target;  // Counted with the one that moves.
         } else if (gap == kNone) {
             // Dropping one app on another makes a folder of the two.
             bool fresh = target == kPlus || g.groups[target].single;
@@ -2840,12 +3030,15 @@ private:
 
     void Mark(int target, int gap = kNone) {
         if (OnPopup()) {
-            if (std::exchange(g.popupDrop, target) != target && g.popupGroup >= 0) DrawPopup();
-        } else if (g.drop != target || g.dropGap != gap) {
+            if (std::exchange(g.popupDrop, target) == target) return;
+            if (g.popupGroup >= 0) DrawPopup();
+        } else {
+            if (g.drop == target && g.dropGap == gap) return;
             g.drop = target;
             g.dropGap = gap;
             DrawBar();
         }
+        SetTimer(g.bar.hwnd, kTimerSpring, kSpringDelay, nullptr);
     }
 
     DWORD Track(POINT at, DWORD allowed) {
@@ -2854,20 +3047,22 @@ private:
         int target = kNone, gap = kNone;
         if (items_ && OnPopup() && g.popupGroup >= 0 && g.view == View::Folder) {
             float x = at.x / g.ui - kPopupPad, y = at.y / g.ui - kPopupPad - kTitleH;
-            int column = std::clamp(static_cast<int>(std::lround(x / kCellW)), 0, g.popupColumns);
+            const auto& group = g.groups[g.popupGroup];
+            int column = std::clamp(static_cast<int>(x / kCellW), 0, g.popupColumns - 1);
             int row = std::max(0, static_cast<int>(y / kCellH));
-            target = std::min(row * g.popupColumns + column, Count(g.groups[g.popupGroup].items));
+            target = std::min(row * g.popupColumns + column, Count(group.items) - (HeldIn(group) >= 0 ? 1 : 0));
         } else if (items_ && !OnPopup()) {
             Peek();
             ZoomTo(0);
             target = BarHit(at);
             if (target >= 0) {
-                // The middle of a place drops into it, its sides drop beside it.
+                // The middle of a place drops into it, its sides drop beside it. Of a folder that is all of the icon.
                 auto place = std::ranges::find(g.layout.segments, target, &Segment::code);
                 float along = (FromWindow(at).x - ContentLeft() - place->x) / (place->width * place->zoom);
+                float side = g.groups[target].single ? 0.25f : kTile.left / kSlot;
                 bool itself = g.groups[target].path == g.dragged;
-                if (along < 0.25f || itself) gap = target;
-                else if (along > 0.75f) gap = target + 1;
+                if (along < side || itself) gap = target;
+                else if (along > 1 - side) gap = target + 1;
                 if (gap != kNone) target = kNone;
             } else if (target != kPlus) {
                 target = kNone;
@@ -2925,6 +3120,12 @@ void SetBlur(bool blur) {
 void SetClear(float clear) {
     g.clear = clear;
     WriteSetting(L"Clear", std::lround(clear * 100));
+    DrawBar();
+}
+
+void SetBadges(bool badges) {
+    g.badges = badges;
+    WriteSetting(L"Badges", badges);
     DrawBar();
 }
 
@@ -3077,7 +3278,7 @@ void DrawFolderPage(float y) {
 }
 
 void DrawLookPage(float y) {
-    DrawCard(y, g.blur ? 5 : 4);
+    DrawCard(y, g.blur ? 6 : 5);
     DrawSettingName(y, L"크기");
     DrawSlider(y, g.size, kMinSize, kMaxSize, [](float size) {
         g.size = size;
@@ -3095,6 +3296,13 @@ void DrawLookPage(float y) {
         DrawSlider(y, g.clear, 0, 1, SetClear);
         y += kSettingH;
     }
+    const bool blocked = g.badges && !g.sample.alertsAllowed;
+    DrawSettingName(y, L"알림 개수 표시", blocked ? L"Windows가 알림 액세스를 막고 있습니다." : L"");
+    if (blocked)
+        DrawButton({kPageEnd - 190, y + 8, kPageEnd - 70, y + 38}, L"허용하러 가기", false,
+                   [] { Open(L"ms-settings:privacy-notifications"); });
+    DrawSwitch(y, g.badges, [] { SetBadges(!g.badges); });
+    y += kSettingH;
     DrawSettingName(y, L"CPU · RAM · GPU 표시");
     constexpr const wchar_t* looks[]{L"링", L"막대"};
     DrawSegments(y, looks, g.level, [](int level) {
@@ -3109,6 +3317,7 @@ void DrawLookPage(float y) {
         SetMagnify(true);
         SetBlur(true);
         SetClear(kClear);
+        SetBadges(true);
         SaveDockSize();
         Refresh();
     });
@@ -3441,6 +3650,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
     POINT cursor{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
     ClientToScreen(hwnd, &cursor);
     const POINT at{cursor.x - g.barRect.left, cursor.y - g.barRect.top};
+    if (message == kMsgDragImage) return GiveDragImage(*reinterpret_cast<SHDRAGIMAGE*>(lparam));
     switch (message) {
     case WM_WINDOWPOSCHANGED:
         g.bar.behind.Follow(g.blur);
@@ -3454,6 +3664,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
             std::scoped_lock hold(g.lock);
             g.sample = g.pending;
         }
+        NoteFront();
         Refresh();
         if (IsWindowVisible(g.settings.hwnd)) DrawSettings();  // The dock may have been changed directly.
         return 0;
@@ -3488,6 +3699,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         case kTimerSlide: StepSlide(); break;
         case kTimerEdge: WatchEdge(); break;
         case kTimerShrink: ShrinkWhenLeft(); break;
+        case kTimerSpring: Spring(); break;
         case kTimerIme: UpdateIme(); break;
         case kTimerTray:
             KillTimer(hwnd, kTimerTray);
@@ -3516,19 +3728,28 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         }
         if (g.press != kNone && Dragging(g.pressAt, at)) {
             ZoomTo(0);
-            if (int press = g.press; !Exists(press)) {  // The app ended while it was held.
-                ReleaseCapture();
+            const int press = g.press;
+            auto place = std::ranges::find(g.layout.segments, press, &Segment::code);
+            auto hold = [&](const ComPtr<ID2D1Bitmap>& rest, const ComPtr<ID2D1Bitmap>& zoomed) {
+                Hold(g.bar, place->zoom > 1.02f ? zoomed : rest, IconArea(*place), g.scale, at);
+            };
+            if ((press >= 0 || press <= kOpen) && (!Exists(press) || place == g.layout.segments.end())) {
+                ReleaseCapture();  // The app ended while it was held.
                 return 0;
             } else if (press <= kOpen) {
-                auto source = g.openApps[kOpen - press].source;
+                const auto& app = g.openApps[kOpen - press];
+                auto source = app.source;
+                hold(app.icon, app.zoomed);
                 ReleaseCapture();
                 Drag(hwnd, source.Get(), DROPEFFECT_LINK | DROPEFFECT_COPY);
                 return 0;
             } else if (press >= 0 && g.groups[press].single) {
+                hold(g.groups[press].items[0].rest, g.groups[press].items[0].zoomed);
                 ReleaseCapture();
                 DragShortcut(hwnd, g.groups[press].path);
                 return 0;
-            } else if (press >= 0) {
+            } else if (press >= 0 && !g.reordering) {
+                g.grip = (FromWindow(at).x - ContentLeft() - place->x) / place->zoom;
                 g.reordering = true;
             } else if (press == kGrip || press == kEdge || press == kTop) {
                 g.resizing = true;
@@ -3540,15 +3761,15 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         }
         if (g.reordering) {
             auto first = std::ranges::find(g.layout.segments, 0, &Segment::code);
-            float x = FromWindow(at).x - ContentLeft() - first->start;
-            int to = std::clamp(static_cast<int>(x / kSlot), 0, Count(g.groups) - 1);
+            g.pointer = FromWindow(at).x - ContentLeft();
+            int to = std::clamp(static_cast<int>((g.pointer - first->start) / kSlot), 0, Count(g.groups) - 1);
             if (to != g.press) {
                 auto from = g.groups.begin() + g.press, target = g.groups.begin() + to;
                 if (to > g.press) std::rotate(from, from + 1, target + 1);
                 else std::rotate(target, from, from + 1);
                 g.press = g.hover = to;
-                DrawBar();
             }
+            DrawBar();
             return 0;
         }
         {
@@ -3588,7 +3809,8 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
     }
     case WM_CAPTURECHANGED:
         g.press = kNone;
-        g.reordering = g.resizing = false;
+        g.resizing = false;
+        if (std::exchange(g.reordering, false)) DrawBar();
         return 0;
     case WM_RBUTTONUP:
         if (int hit = BarHit(at); hit <= kOpen) OpenAppMenu(kOpen - hit);
@@ -3771,6 +3993,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     g.strong = MakeFormat(15, bold, DWRITE_TEXT_ALIGNMENT_CENTER);
     g.figure = MakeFormat(12.5f, bold, DWRITE_TEXT_ALIGNMENT_CENTER);
     g.note = MakeFormat(10.5f, normal, DWRITE_TEXT_ALIGNMENT_CENTER);
+    g.badge = MakeFormat(11, bold, DWRITE_TEXT_ALIGNMENT_CENTER);
     g.glyph = MakeFormat(17, normal, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, L"Segoe Fluent Icons");
     g_d2d->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND), nullptr, 0, &g.round);
 
@@ -3783,6 +4006,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     g.size = std::clamp(ReadSetting(L"Size", 100) / 100.0f, kMinSize, kMaxSize);
     g.showTaskbar = ReadSetting(L"ShowTaskbar") != 0;
     g.magnify = ReadSetting(L"Magnify", 1) != 0;
+    g.badges = ReadSetting(L"Badges", 1) != 0;
     g.blur = ReadSetting(L"Blur", ReadSetting(L"EnableTransparency", 1, kThemeKey)) != 0;
     g.clear = std::min(ReadSetting(L"Clear", std::lround(kClear * 100)) / 100.0f, 1.0f);
     g.mode = static_cast<Mode>(std::min<DWORD>(ReadSetting(L"Mode"), 2));
