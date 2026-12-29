@@ -89,6 +89,7 @@ constexpr wchar_t kSettingsKey[] = L"Software\\" TASKDECK;
 constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" TASKDECK;
 constexpr wchar_t kThemeKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 constexpr wchar_t kMutex[] = L"Local\\" TASKDECK, kGuardMutex[] = L"Local\\" TASKDECK L".Guard";
+constexpr wchar_t kReleases[] = L"https://github.com/sj00c/window-task-bar/releases/latest";
 constexpr wchar_t kProgram[] = TASKDECK L".exe", kBlurClass[] = L"TaskDeckBlur";
 constexpr wchar_t kExplorerKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
 
@@ -3526,13 +3527,16 @@ void DrawGeneralPage(float y) {
     DrawSettingName(y + kSettingH, L"Windows 작업 표시줄도 보이기");
     DrawSwitch(y + kSettingH, g.showTaskbar, [] { SetShowTaskbar(!g.showTaskbar); });
     y += 2 * kSettingH + 16;
-    DrawCard(y, 2);
+    DrawCard(y, 3);
     DrawSettingName(y, L"폴더가 저장된 곳", L"바로가기를 직접 정리할 수 있습니다.");
     DrawButton({kPageEnd - 104, y + 8, kPageEnd - 14, y + 38}, L"열기", false, [] { Open(g.root.wstring()); });
-    DrawSettingName(y + kSettingH, L"TaskDeck 종료", L"원래 작업 표시줄로 돌아갑니다.");
-    DrawButton({kPageEnd - 104, y + kSettingH + 8, kPageEnd - 14, y + kSettingH + 38}, L"종료", true,
+    y += kSettingH;
+    DrawSettingName(y, L"TaskDeck " VERSION_TEXT, L"브라우저에서 최신 버전을 보여 줍니다.");
+    DrawButton({kPageEnd - 134, y + 8, kPageEnd - 14, y + 38}, L"새 버전 확인", false, [] { Open(kReleases); });
+    y += kSettingH;
+    DrawSettingName(y, L"TaskDeck 종료", L"원래 작업 표시줄로 돌아갑니다.");
+    DrawButton({kPageEnd - 104, y + 8, kPageEnd - 14, y + 38}, L"종료", true,
                [] { PostMessageW(g.bar.hwnd, WM_CLOSE, 0, 0); });
-    g.settings.Text(L"TaskDeck " VERSION_TEXT, g.hint.Get(), {kPageX, kSettingsH - 34, kPageEnd, kSettingsH - 14}, Ink(0.5f));
 }
 
 // The settings stay where they are while the dock may go to another screen.
