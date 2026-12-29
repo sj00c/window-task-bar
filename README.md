@@ -16,7 +16,7 @@ Windows 11 작업 표시줄을 macOS Dock처럼 바꿔 주는 작은 프로그�
 
 Windows 11(x64)이 필요합니다. 관리자 권한은 필요 없습니다.
 
-1. [Releases](../../releases)에서 `TaskDeck-버전.zip`을 받아 압축을 모두 풉니다. 올라온 파일이 없으면 [직접 빌드](#직접-빌드)하세요.
+1. [Releases](../../releases/latest)에서 `TaskDeck-버전.zip`을 받아 압축을 모두 풉니다.
 2. `install.cmd`를 더블클릭합니다.
 
 업데이트도 같은 방법입니다. 폴더와 설정은 그대로 남습니다.
