@@ -1,0 +1,30 @@
+#include <winver.h>
+#include "version.h"
+
+1 ICON "app.ico"
+
+1 VERSIONINFO
+FILEVERSION VERSION_NUMBERS
+PRODUCTVERSION VERSION_NUMBERS
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041204B0"
+        BEGIN
+            VALUE "CompanyName", "Seokju"
+            VALUE "FileDescription", "TaskDeck"
+            VALUE "FileVersion", VERSION_TEXT
+            VALUE "InternalName", "TaskDeck"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Seokju. MIT License."
+            VALUE "OriginalFilename", "TaskDeck.exe"
+            VALUE "ProductName", "TaskDeck"
+            VALUE "ProductVersion", VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0412, 1200
+    END
+END

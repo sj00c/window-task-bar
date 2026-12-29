@@ -1,0 +1,7 @@
+/build/
+
+# Editors keep local paths in these.
+/.vs/
+/.vscode/
+/.idea/
+*.user
