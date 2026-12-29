@@ -36,8 +36,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
           $zip = Get-Item build/TaskDeck-*.zip
           if ($zip.Name -ne "TaskDeck-$($env:GITHUB_REF_NAME.Substring(1)).zip") { throw "The tag does not match src/version.h: $($zip.Name)" }
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-          gh release create $env:GITHUB_REF_NAME $zip --title "TaskDeck $($env:GITHUB_REF_NAME)" --notes "SHA-256: ``$hash``"
+          # The message of the tag tells what is new.
+          $tag = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$env:GITHUB_REF_NAME" --jq .object.url
+          $news = (gh api $tag --jq .message) -join "`n"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @"
+          $news
+
+          **쓰던 분은** 이전 버전을 제거하지 말고, zip을 풀어 ``install.cmd``를 실행하세요. 폴더와 설정이 그대로 남습니다.
+
+          SHA-256: ``$hash``
+          "@ | Set-Content notes.md -Encoding utf8
+          gh release create $env:GITHUB_REF_NAME $zip --title "TaskDeck $($env:GITHUB_REF_NAME)" --notes-file notes.md
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
