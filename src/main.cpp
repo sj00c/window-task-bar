@@ -40,11 +40,9 @@
 #include <fstream>
 #include <functional>
 #include <map>
-#include <memory>
 #include <mutex>
 #include <numbers>
 #include <optional>
-#include <ranges>
 #include <span>
 #include <string>
 #include <thread>
@@ -131,24 +129,13 @@ struct Sample {
     double vramUsed = 0, vramTotal = 0;  // The total is zero when there is no memory of its own.
 };
 
-// What icons are drawn at: the scaling of a screen, and of the dock on it.
-struct Sizing {
-    float ui = 0, scale = 0;
-    auto operator<=>(const Sizing&) const = default;
-};
-
-struct Icons {
-    ComPtr<ID2D1Bitmap> rest, zoomed, big;  // On the dock at rest and under the pointer; in the popup.
-};
-
 struct Item {
     std::wstring name;
     fs::path path;
     fs::file_time_type written{};
     std::wstring iconFile;
     int iconIndex = 0;
-    ComPtr<IShellItem> source;
-    std::map<Sizing, Icons> icons;
+    ComPtr<ID2D1Bitmap> rest, zoomed, big;  // On the dock at rest and under the pointer; in the popup.
     std::wstring exe, id;  // What it starts: program path and application ID, either may be empty.
     std::vector<HWND> windows;  // Open windows, most recently used first.
 };
@@ -165,7 +152,7 @@ struct OpenApp {
     int iconIndex = 0;
     bool kept = false;      // Has a shortcut on the dock or in a folder.
     ComPtr<IShellItem> source;
-    std::map<Sizing, Icons> icons;
+    ComPtr<ID2D1Bitmap> icon, zoomed;
     std::vector<HWND> windows;  // Most recently used first.
 };
 
@@ -353,13 +340,6 @@ public:
         dc_ = CreateCompatibleDC(nullptr);
     }
 
-    // For surfaces that take turns drawing the same bitmaps, which belong to one render target.
-    void InitLike(const Surface& other) {
-        rt = other.rt;
-        brush = other.brush;
-        dc_ = CreateCompatibleDC(nullptr);
-    }
-
     void Begin(SIZE size, float scale) {
         if (size.cx != size_.cx || size.cy != size_.cy) {
             BITMAPINFO info{};
@@ -430,67 +410,51 @@ private:
     SIZE size_{};
 };
 
-// The dock on one screen. It outlives that screen, to be used again for the next one that appears.
-struct Dock {
-    Surface bar, tip;
-    HMONITOR screen = nullptr;  // None while there is no screen for it.
-    RECT monitor{}, reservedOn{};
-    float ui = 1;     // Display scaling, used by the popup.
-    float fit = 1;    // Below one when there are more apps than the screen has room for.
-    float scale = 1;  // Those and the chosen size together, used by the dock.
-    Sizing sizing;    // Of the icons it draws, which are stretched while the size is being changed.
-
-    bool fullscreen = false, appBar = false;
-    bool revealed = false, watching = false;
-    int edgeTicks = 0;
-    float slide = 0;  // How far the dock has moved off the screen: 0 not at all, 1 completely.
-    long reserved = -1;
-    long center = 0;  // Along the screen edge the dock is on.
-    long edge = 0;    // The side of the dock facing that edge.
-
-    Layout target, layout;  // While the width animates, layout is the wider of the old and new ones.
-    float shown = 0, shownH = 0, fromW = 0, fromH = 0;
-    ULONGLONG animateStart = 0;
-    bool peek = false;
-    int outside = 0;
-    RECT barRect{};
-    int hover = kNone;
-    int drop = kNone, dropGap = kNone;  // A drag is over this place, or between places.
-    float zoom = 0, zoomTo = 0, pointer = 0;
-    bool tracking = false;
-};
-
 struct App {
     HINSTANCE instance = nullptr;
     fs::path root;
-    std::vector<std::unique_ptr<Dock>> docks;  // The first is on the primary screen.
-    Dock *popupDock = nullptr, *settingsDock = nullptr;  // Where these were opened.
-    Surface popup, menu, settings;
+    Surface bar, popup, tip, menu, settings;
     ComPtr<IDWriteTextFormat> title, heading, caption, hint, row, body, strong, figure, note, glyph;
     ComPtr<ID2D1StrokeStyle> round;
 
     std::vector<Group> groups;
     std::vector<OpenApp> openApps;  // In the order they were first seen.
     HWND front = nullptr;           // The window in use; stays while the dock itself is.
-    float size = 1;                 // Dock thickness chosen by the user.
+    float ui = 1;     // Display scaling, used by the popup.
+    float size = 1;   // Dock thickness chosen by the user.
+    float fit = 1;    // Below one when there are more apps than the screen has room for.
+    float scale = 1;  // All together, used by the dock.
+    float iconScale = 0;
     bool light = false, hangul = false;
 
     HWND tray = nullptr;
-    bool showTaskbar = false, allScreens = true;
-    bool fullscreen = false;  // As Windows reports it, for whichever screen.
+    bool showTaskbar = false, appBar = false;
+    bool reported = false, fullscreen = false;  // A full-screen app: on any screen, as Windows says, and on the dock's.
     Mode mode = Mode::Pinned;
     Side side = Side::Bottom;
+    bool revealed = false, watching = false;
+    int edgeTicks = 0;
+    float slide = 0;  // How far the dock has moved off the screen: 0 not at all, 1 completely.
+    long reserved = -1;
+    long dockCenter = 0;  // Along the screen edge the dock is on.
+    long dockEdge = 0;    // The side of the dock facing that edge.
+    RECT monitor{}, reservedOn{};
+    Layout target, layout;  // While the width animates, layout is the wider of the old and new ones.
+    float shown = 0, shownH = 0, fromW = 0, fromH = 0;
+    ULONGLONG animateStart = 0;
     int level = 0;  // Widest layout the user wants.
-    bool collapsed = false, resizing = false, menuOpen = false;
-    int press = kNone;
+    bool collapsed = false, peek = false, resizing = false, menuOpen = false;
+    int outside = 0;
+    RECT barRect{};
+    int hover = kNone, press = kNone;
+    int drop = kNone, dropGap = kNone;  // A drag is over this place, or between places.
     POINT pressAt{};
     bool magnify = true, blur = true;
     float clear = kClear;  // How much of what is behind shines through the blurred panels.
     winrt::Windows::System::DispatcherQueueController queue{nullptr};  // The compositor needs one on this thread.
-    composition::Compositor compositor{nullptr};
-    composition::CompositionBrush behind{nullptr};  // None where Windows cannot blur.
+    float zoom = 0, zoomTo = 0, pointer = 0;
     fs::path nameNext;  // Folder just made by dropping, about to be named.
-    bool pressedOpen = false, reordering = false;
+    bool tracking = false, pressedOpen = false, reordering = false;
 
     View view = View::Folder;
     int popupGroup = kNone, popupColumns = 1;
@@ -523,36 +487,6 @@ struct App {
     Sample sample;
 } g;
 
-Dock* dock = nullptr;  // The one at hand.
-
-// Makes another dock the one at hand for as long as this lives, message loops inside included.
-class On {
-public:
-    explicit On(Dock* next) : before_(std::exchange(dock, next)) {}
-    ~On() { dock = before_; }
-    On(const On&) = delete;
-    On& operator=(const On&) = delete;
-
-private:
-    Dock* before_;
-};
-
-// By index, as a screen may be added meanwhile.
-template <class Act>
-void EachDock(Act&& act) {
-    for (size_t i = 0; i < g.docks.size(); i++) {
-        if (!g.docks[i]->screen) continue;
-        On on(g.docks[i].get());
-        act();
-    }
-}
-
-// This one also does what is needed only once.
-Dock* Main() { return g.docks.front().get(); }
-
-// The folder that is open over the dock at hand.
-int OpenHere() { return g.popupDock == dock ? g.popupGroup : kNone; }
-
 template <class List>
 int Count(const List& list) { return static_cast<int>(list.size()); }
 
@@ -579,28 +513,6 @@ std::string ToUtf8(const std::wstring& text) {
     return narrow;
 }
 
-struct Screen {
-    HMONITOR handle;
-    RECT area;
-    float scaling;
-};
-
-// Those a dock belongs on, the primary one first.
-std::vector<Screen> Screens() {
-    std::vector<Screen> screens;
-    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR handle, HDC, LPRECT area, LPARAM out) -> BOOL {
-        auto& found = *reinterpret_cast<std::vector<Screen>*>(out);
-        MONITORINFO info{sizeof(info)};
-        UINT dpi = 96, same = 96;
-        if (!GetMonitorInfoW(handle, &info)) return TRUE;
-        GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &dpi, &same);
-        const bool primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
-        if (primary || g.allScreens) found.insert(primary ? found.begin() : found.end(), {handle, *area, dpi / 96.0f});
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&screens));
-    return screens;
-}
-
 fs::path ProgramPath() {
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(nullptr, path, MAX_PATH);
@@ -608,6 +520,32 @@ fs::path ProgramPath() {
 }
 
 bool Vertical() { return g.side != Side::Bottom; }
+
+RECT AreaOf(HMONITOR screen) {
+    MONITORINFO info{sizeof(info)};
+    GetMonitorInfoW(screen, &info);
+    return info.rcMonitor;
+}
+
+float ScalingOf(HMONITOR screen) {
+    UINT dpi = 96, same = 96;
+    GetDpiForMonitor(screen, MDT_EFFECTIVE_DPI, &dpi, &same);
+    return dpi / 96.0f;
+}
+
+// The screen the dock is on: at the bottom the primary one, at a side the last one that way, so that it never lies
+// between two screens.
+HMONITOR HomeScreen() {
+    HMONITOR home = MonitorFromPoint({}, MONITOR_DEFAULTTOPRIMARY);
+    if (!Vertical()) return home;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR screen, HDC, LPRECT area, LPARAM out) -> BOOL {
+        auto& home = *reinterpret_cast<HMONITOR*>(out);
+        const RECT best = AreaOf(home);
+        if (g.side == Side::Left ? area->left < best.left : area->right > best.right) home = screen;
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&home));
+    return home;
+}
 
 D2D1_COLOR_F Ink(float alpha) { return g.light ? D2D1::ColorF(0, alpha) : D2D1::ColorF(0xFFFFFF, alpha); }
 D2D1_COLOR_F Tint(const Hue& hue, float alpha = 1) { return D2D1::ColorF(g.light ? hue.light : hue.dark, alpha); }
@@ -824,7 +762,7 @@ bool Check(HRESULT result, const wchar_t* problem) {
     wchar_t reason[512]{};
     FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, result, 0, reason, 512, nullptr);
     ClosePopup();
-    MessageBoxW(dock->bar.hwnd, std::format(L"{}\n\n{}", problem, reason).c_str(), L"TaskDeck",
+    MessageBoxW(g.bar.hwnd, std::format(L"{}\n\n{}", problem, reason).c_str(), L"TaskDeck",
                 MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
     return false;
 }
@@ -1005,54 +943,32 @@ void Resolve(Item& item, IShellItem* source) {
     if (item.exe.empty()) item.exe = Property(target.Get(), PKEY_Link_TargetParsingPath);
 }
 
-Item LoadItem(const fs::path& path) {
+Item LoadItem(const fs::path& path, bool single) {
     Item item;
     item.name = IsShortcut(path) ? path.stem() : path.filename();
     item.path = path;
-    item.source = ShellItem(path);
-    Resolve(item, item.source.Get());
-    return item;
-}
-
-// Loads the icons that are missing at the sizes the docks draw them, and lets go of those at other sizes.
-void LoadIcons() {
-    auto load = [](auto& entry, float size, bool inFolder) {
-        std::erase_if(entry.icons, [](auto& kept) {
-            return std::ranges::none_of(g.docks, [&](auto& each) { return each->screen && each->sizing == kept.first; });
-        });
-        for (auto& each : g.docks) {
-            const auto [ui, scale] = each->sizing;
-            if (!each->screen || scale == 0 || entry.icons.contains(each->sizing)) continue;
-            auto get = [&](float dips, float by, Surface& surface) {
-                return BestIcon(entry.iconFile, entry.iconIndex, entry.source.Get(), dips, by, surface);
-            };
-            entry.icons[each->sizing] = {get(size, scale, each->bar), get(size * (1 + kZoomGain), scale, each->bar),
-                                         inFolder ? get(kIcon, ui, g.popup) : nullptr};
-        }
+    auto source = ShellItem(path);
+    Resolve(item, source.Get());
+    auto load = [&](float dips, float scale, Surface& surface) {
+        return BestIcon(item.iconFile, item.iconIndex, source.Get(), dips, scale, surface);
     };
-    for (auto& group : g.groups)
-        for (auto& item : group.items) load(item, group.single ? kApp : kMini, !group.single);
-    for (auto& app : g.openApps) load(app, kApp, false);
-}
-
-// Of an item or an open app, for the dock at hand.
-template <class Entry>
-const Icons& IconsOf(const Entry& entry) {
-    static const Icons none;
-    auto found = entry.icons.find(dock->sizing);
-    return found == entry.icons.end() ? none : found->second;
+    float size = single ? kApp : kMini;
+    item.rest = load(size, g.scale, g.bar);
+    item.zoomed = load(size * (1 + kZoomGain), g.scale, g.bar);
+    if (!single) item.big = load(kIcon, g.ui, g.popup);
+    return item;
 }
 
 // Reads the directories. Unchanged items are kept, because loading icons takes long enough to be felt.
 void LoadGroups() {
     auto before = std::exchange(g.groups, {});
-    auto load = [&](const fs::path& path) {
+    auto load = [&](const fs::path& path, bool single) {
         std::error_code error;
         auto written = fs::last_write_time(path, error);
         for (auto& group : before)
             for (auto& item : group.items)
                 if (item.path == path && item.written == written) return std::move(item);
-        Item item = LoadItem(path);
+        Item item = LoadItem(path, single);
         item.written = written;
         return item;
     };
@@ -1061,11 +977,11 @@ void LoadGroups() {
         if (attributes == INVALID_FILE_ATTRIBUTES) continue;  // Being deleted: neither a folder nor an app.
         Group group{path.filename(), path, {}, !(attributes & FILE_ATTRIBUTE_DIRECTORY)};
         if (group.single) {
-            group.items.push_back(load(path));
+            group.items.push_back(load(path, true));
             group.name = group.items[0].name;
         } else {
             group.color = ReadColor(path);
-            for (auto& entry : OrderedEntries(path)) group.items.push_back(load(entry));
+            for (auto& entry : OrderedEntries(path)) group.items.push_back(load(entry, false));
         }
         g.groups.push_back(std::move(group));
     }
@@ -1302,29 +1218,27 @@ std::vector<AppWindow> AppWindows() {
     return windows;
 }
 
-// Whether the topmost program on the screen of the dock at hand has all of it to itself.
+// Whether the topmost program on the dock's screen has all of it to itself.
 bool Covered() {
-    struct Search {
-        RECT screen;
-        bool covered;
-    } search{dock->monitor, false};
+    bool covered = false;
     EnumWindows([](HWND hwnd, LPARAM out) -> BOOL {
-        auto& [screen, covered] = *reinterpret_cast<Search*>(out);
         // Overlays, the desktop and the taskbar are none.
         constexpr LONG_PTR none = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
         if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || hwnd == GetShellWindow() || Cloaked(hwnd)) return TRUE;
         if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & none) return TRUE;
         RECT area;
         GetWindowRect(hwnd, &area);
+        const RECT& screen = g.monitor;
         const POINT middle{(area.left + area.right) / 2, (area.top + area.bottom) / 2};
         const bool covers = area.left <= screen.left && area.top <= screen.top && area.right >= screen.right &&
                             area.bottom >= screen.bottom;
         if (!covers && !PtInRect(&screen, middle)) return TRUE;
         // A maximised window is as large where nothing is kept clear, but still has its frame.
-        covered = covers && !(IsZoomed(hwnd) && (GetWindowLongPtrW(hwnd, GWL_STYLE) & (WS_DLGFRAME | WS_THICKFRAME)));
+        const bool framed = IsZoomed(hwnd) && (GetWindowLongPtrW(hwnd, GWL_STYLE) & (WS_DLGFRAME | WS_THICKFRAME));
+        *reinterpret_cast<bool*>(out) = covers && !framed;
         return FALSE;
-    }, reinterpret_cast<LPARAM>(&search));
-    return search.covered;
+    }, reinterpret_cast<LPARAM>(&covered));
+    return covered;
 }
 
 Item* FindItem(const AppWindow& window) {
@@ -1384,6 +1298,11 @@ void UpdateWindows() {
         app->windows.push_back(window.hwnd);
     }
     std::erase_if(g.openApps, [](auto& app) { return app.windows.empty(); });
+    for (auto& app : g.openApps) {
+        if (app.icon) continue;
+        app.icon = BestIcon(app.iconFile, app.iconIndex, app.source.Get(), kApp, g.scale, g.bar);
+        app.zoomed = BestIcon(app.iconFile, app.iconIndex, app.source.Get(), kApp * (1 + kZoomGain), g.scale, g.bar);
+    }
 }
 
 void ShowAppWindow(HWND hwnd) {
@@ -1435,7 +1354,7 @@ void DrawFolder(const Group& group) {
         if (add) {
             s.Fill({x + 4, y + 4, x + kIcon - 4, y + kIcon - 4}, 11, Ink(0.08f));
             s.Plus(x + kIcon / 2, y + kIcon / 2, 8, Ink(0.6f));
-        } else if (auto& icon = IconsOf(group.items[i]).big) {
+        } else if (auto& icon = group.items[i].big) {
             s.rt->DrawBitmap(icon.Get(), D2D1::RectF(x, y, x + kIcon, y + kIcon),
                              group.items[i].path == g.dragged ? 0.35f : 1.0f);
         }
@@ -1460,7 +1379,7 @@ void DrawPicker(const Group& group, float width) {
     int end = std::min(Count(g.matches), g.scroll + kPickerRows);
     for (int i = g.scroll; i < end; i++) {
         auto& app = g.apps[g.matches[i]];
-        if (!app.icon) app.icon = BestIcon({}, 0, app.item.Get(), kRowIcon, dock->ui, s);
+        if (!app.icon) app.icon = BestIcon({}, 0, app.item.Get(), kRowIcon, g.ui, s);
         float y = top + (i - g.scroll) * kRowH;
         if (i == g.popupHover) s.Fill({kPopupPad, y + 1, width - kPopupPad, y + kRowH - 1}, 9, Ink(0.10f));
         float x = kPopupPad + 8, icon = y + (kRowH - kRowIcon) / 2;
@@ -1480,11 +1399,10 @@ void DrawPicker(const Group& group, float width) {
 }
 
 void DrawPopup() {
-    On on(g.popupDock);
     auto& group = g.groups[g.popupGroup];
     auto& s = g.popup;
-    float w = g.popupSize.cx / dock->ui, h = g.popupSize.cy / dock->ui;
-    s.Begin(g.popupSize, dock->ui);
+    float w = g.popupSize.cx / g.ui, h = g.popupSize.cy / g.ui;
+    s.Begin(g.popupSize, g.ui);
     s.rt->Clear(D2D1::ColorF(0, 0.0f));
     D2D1_RECT_F panel{0.5f, 0.5f, w - 0.5f, h - 0.5f};
     FillPanel(s, panel, 22);
@@ -1498,12 +1416,12 @@ void DrawPopup() {
     else DrawFolder(group);
     s.End(g.popupPos);
     s.behind.Shape({g.popupPos.x, g.popupPos.y, g.popupPos.x + g.popupSize.cx, g.popupPos.y + g.popupSize.cy},
-                   {0, 0, static_cast<float>(g.popupSize.cx), static_cast<float>(g.popupSize.cy)}, 22 * dock->ui);
+                   {0, 0, static_cast<float>(g.popupSize.cx), static_cast<float>(g.popupSize.cy)}, 22 * g.ui);
     s.behind.Follow(g.blur);
 }
 
 void PlaceEditor(D2D1_RECT_F r) {
-    auto px = [](float dips) { return static_cast<int>(std::lround(dips * dock->ui)); };
+    auto px = [](float dips) { return static_cast<int>(std::lround(dips * g.ui)); };
     int width = px(r.right - r.left), height = px(r.bottom - r.top), line = px(19);
     SetWindowPos(g.editor, HWND_TOPMOST, g.popupPos.x + px(r.left), g.popupPos.y + px(r.top), width, height, SWP_NOACTIVATE);
     SetWindowPos(g.edit, nullptr, px(8), (height - line) / 2, width - px(16), line, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1514,7 +1432,6 @@ D2D1_RECT_F SearchBox() {
 }
 
 void LayoutPopup() {
-    On on(g.popupDock);
     float width = kPickerW, height = 2 * kPopupPad + kTitleH + kSearchH + kPickerRows * kRowH;
     if (g.view == View::Folder) {
         int cells = Count(g.groups[g.popupGroup].items) + 1;
@@ -1522,22 +1439,21 @@ void LayoutPopup() {
         width = g.popupColumns * kCellW + 2 * kPopupPad;
         height = (cells + g.popupColumns - 1) / g.popupColumns * kCellH + kTitleH + 2 * kPopupPad;
     }
-    g.popupSize = {std::lround(width * dock->ui), std::lround(height * dock->ui)};
-    long gap = std::lround(8 * dock->ui);
-    auto place = std::ranges::find(dock->target.segments, g.popupGroup, &Segment::code);
-    float middle = 0;
-    if (place != dock->target.segments.end()) middle = kGripW + place->start + place->width / 2 - dock->target.width / 2;
-    long center = dock->center + std::lround(middle * dock->scale);
+    g.popupSize = {std::lround(width * g.ui), std::lround(height * g.ui)};
+    long gap = std::lround(8 * g.ui);
+    auto place = std::ranges::find(g.target.segments, g.popupGroup, &Segment::code);
+    float middle = place == g.target.segments.end() ? 0 : kGripW + place->start + place->width / 2 - g.target.width / 2;
+    long center = g.dockCenter + std::lround(middle * g.scale);
     auto beside = [&](long size, long from, long to) {
         return std::clamp(center - size / 2, from + gap, std::max(from + gap, to - gap - size));
     };
-    long inward = std::lround(kBarHeight * dock->scale) + gap;
+    long inward = std::lround(kBarHeight * g.scale) + gap;
     if (Vertical()) {
-        g.popupPos.x = g.side == Side::Left ? dock->edge + inward : dock->edge - inward - g.popupSize.cx;
-        g.popupPos.y = beside(g.popupSize.cy, dock->monitor.top, dock->monitor.bottom);
+        g.popupPos.x = g.side == Side::Left ? g.dockEdge + inward : g.dockEdge - inward - g.popupSize.cx;
+        g.popupPos.y = beside(g.popupSize.cy, g.monitor.top, g.monitor.bottom);
     } else {
-        g.popupPos.x = beside(g.popupSize.cx, dock->monitor.left, dock->monitor.right);
-        g.popupPos.y = dock->edge - inward - g.popupSize.cy;
+        g.popupPos.x = beside(g.popupSize.cx, g.monitor.left, g.monitor.right);
+        g.popupPos.y = g.dockEdge - inward - g.popupSize.cy;
     }
     if (g.view == View::Picker && g.editing) PlaceEditor(SearchBox());
 }
@@ -1556,7 +1472,7 @@ void EndEdit(bool save, bool refocus) {
 void BeginEdit(D2D1_RECT_F r, const std::wstring& text, std::function<void(std::wstring)> commit) {
     if (g.editFont) DeleteObject(g.editFont);
     if (g.editBrush) DeleteObject(g.editBrush);
-    g.editFont = CreateFontW(-static_cast<int>(std::lround(13 * dock->ui)), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+    g.editFont = CreateFontW(-static_cast<int>(std::lround(13 * g.ui)), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                              CLEARTYPE_QUALITY, 0, L"Malgun Gothic");
     g.editBrush = CreateSolidBrush(g.light ? RGB(255, 255, 255) : RGB(20, 20, 22));
     SendMessageW(g.edit, WM_SETFONT, reinterpret_cast<WPARAM>(g.editFont), FALSE);
@@ -1579,25 +1495,19 @@ void ClosePopup() {
     g.apps.clear();
     g.matches.clear();
     ShowWindow(g.popup.hwnd, SW_HIDE);
-    PostMessageW(Main()->bar.hwnd, kMsgRefresh, 0, 0);
-}
-
-// Unless it belongs to the dock on another screen.
-void ClosePopupHere() {
-    if (OpenHere() >= 0) ClosePopup();
+    PostMessageW(g.bar.hwnd, kMsgRefresh, 0, 0);
 }
 
 void OpenPopup(int index) {
     ClosePopup();
-    g.popupDock = dock;
     g.popupGroup = index;
     g.popupHover = g.popupPress = g.popupDrop = kNone;
-    dock->zoom = dock->zoomTo = 0;
+    g.zoom = g.zoomTo = 0;
     LayoutPopup();
     DrawPopup();
     SetWindowPos(g.popup.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     SetForegroundWindow(g.popup.hwnd);
-    PostMessageW(Main()->bar.hwnd, kMsgRefresh, 0, 0);
+    PostMessageW(g.bar.hwnd, kMsgRefresh, 0, 0);
 }
 
 // Re-reads the directories while keeping whatever popup is open.
@@ -1619,7 +1529,7 @@ void Reload() {
 
 void RenameGroup() {
     fs::path path = g.groups[g.popupGroup].path;
-    float width = g.popupSize.cx / dock->ui;
+    float width = g.popupSize.cx / g.ui;
     BeginEdit({kPopupPad, kPopupPad - 3, width - kPopupPad, kPopupPad + 25}, path.filename(), [path](std::wstring name) {
         int index = GroupIndex(path);
         if (index < 0 || name.empty() || name == path.filename()) return;
@@ -1639,7 +1549,7 @@ void NameFolder(int index) {
 void RenameItem(int index) {
     auto& item = g.groups[g.popupGroup].items[index];
     auto cell = PopupCell(index);
-    float width = g.popupSize.cx / dock->ui, left = std::clamp(cell.left - 30, 6.0f, width - kCellW - 66);
+    float width = g.popupSize.cx / g.ui, left = std::clamp(cell.left - 30, 6.0f, width - kCellW - 66);
     BeginEdit({left, cell.top + kIcon + 14, left + kCellW + 60, cell.bottom}, item.name, [path = item.path](std::wstring name) {
         int group = GroupIndex(path.parent_path());
         if (IsShortcut(path) && !name.empty()) name += path.extension();
@@ -1732,7 +1642,7 @@ public:
         GetCursorPos(&cursor);
         SetForegroundWindow(owner.hwnd);
         g.menuOpen = true;
-        UINT flags = TPM_RETURNCMD | TPM_NONOTIFY | (&owner == &dock->bar ? TPM_BOTTOMALIGN : TPM_TOPALIGN);
+        UINT flags = TPM_RETURNCMD | TPM_NONOTIFY | (&owner == &g.bar ? TPM_BOTTOMALIGN : TPM_TOPALIGN);
         int choice = TrackPopupMenu(handle_, flags, cursor.x, cursor.y, 0, owner.hwnd, nullptr);
         g.menuOpen = false;
         DestroyMenu(handle_);
@@ -1771,17 +1681,17 @@ void MeasureMenuItem(MEASUREITEMSTRUCT& item) {
     else if (entry.kind == MenuEntry::Swatch) width = height = kSwatchSize;
     else width = TextSize(entry.text, entry.kind == MenuEntry::Header ? g.strong.Get() : g.row.Get()).width + 76;
     // Windows adds room for a check mark by itself.
-    item.itemWidth = static_cast<UINT>(std::max(0l, std::lround(width * dock->ui) - GetSystemMetrics(SM_CXMENUCHECK)));
-    item.itemHeight = std::lround(height * dock->ui);
+    item.itemWidth = static_cast<UINT>(std::max(0l, std::lround(width * g.ui) - GetSystemMetrics(SM_CXMENUCHECK)));
+    item.itemHeight = std::lround(height * g.ui);
 }
 
 void DrawMenuItem(const DRAWITEMSTRUCT& item) {
     const auto& entry = *reinterpret_cast<const MenuEntry*>(item.itemData);
     auto& s = g.menu;
-    const float w = (item.rcItem.right - item.rcItem.left) / dock->ui, h = (item.rcItem.bottom - item.rcItem.top) / dock->ui;
+    const float w = (item.rcItem.right - item.rcItem.left) / g.ui, h = (item.rcItem.bottom - item.rcItem.top) / g.ui;
     const float middle = h / 2;
     const bool selected = (item.itemState & ODS_SELECTED) && entry.kind != MenuEntry::Header;
-    s.Begin(item.hDC, item.rcItem, dock->ui);
+    s.Begin(item.hDC, item.rcItem, g.ui);
     s.rt->Clear(D2D1::ColorF(g.light ? 0xF6F6F8 : 0x2B2B2F));
     auto dot = [&](float x, float radius) {
         s.Fill({x - radius, middle - radius, x + radius, middle + radius}, radius, D2D1::ColorF(entry.color));
@@ -1869,7 +1779,7 @@ void Drag(HWND from, IShellItem* item, DWORD allowed) {
 // Drags a shortcut out of the popup or off the dock.
 void DragShortcut(HWND from, const fs::path& path) {
     g.dragged = path;
-    dock->hover = g.popupHover = g.popupPress = kNone;
+    g.hover = g.popupHover = g.popupPress = kNone;
     if (g.popupGroup >= 0) DrawPopup();
     Drag(from, ShellItem(g.dragged).Get(), DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK);
     g.dragged.clear();
@@ -1878,7 +1788,7 @@ void DragShortcut(HWND from, const fs::path& path) {
 
 int PopupHit(float x, float y) {
     if (g.popupGroup < 0) return kNone;
-    float width = g.popupSize.cx / dock->ui;
+    float width = g.popupSize.cx / g.ui;
     if (y >= kPopupPad - 2 && y < kPopupPad + 24 && x >= kPopupPad && x < width - kPopupPad) return kTitle;
     if (g.view == View::Picker) {
         float top = kPopupPad + kTitleH + kSearchH;
@@ -1898,9 +1808,8 @@ bool Dragging(POINT from, POINT to) {
 }
 
 LRESULT CALLBACK PopupProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-    On on(g.popupDock);
     POINT at{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-    auto hit = [&] { return PopupHit(at.x / dock->ui, at.y / dock->ui); };
+    auto hit = [&] { return PopupHit(at.x / g.ui, at.y / g.ui); };
     switch (message) {
     case WM_WINDOWPOSCHANGED:
         g.popup.behind.Follow(g.blur);
@@ -1971,7 +1880,6 @@ LRESULT CALLBACK PopupProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
 }
 
 LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-    On on(g.popupDock);
     switch (message) {
     case WM_ACTIVATE:
         if (LOWORD(wparam) == WA_INACTIVE && g.editing) {
@@ -2003,7 +1911,6 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
 }
 
 LRESULT CALLBACK EditKeys(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR) {
-    On on(g.popupDock);
     if (message == WM_MOUSEWHEEL) return SendMessageW(g.popup.hwnd, message, wparam, lparam);
     if (message == WM_CHAR && (wparam == VK_RETURN || wparam == VK_ESCAPE)) return 0;  // Silences the beep.
     if (message == WM_KEYDOWN && (wparam == VK_RETURN || wparam == VK_ESCAPE)) {
@@ -2063,12 +1970,12 @@ void Arrange(Layout& layout) {
         if (!segment.grows) continue;
         first = std::min(first, segment.start);
         last = std::max(last, segment.start + segment.width);
-        float distance = std::abs(segment.start + segment.width / 2 - dock->pointer) / kZoomReach;
+        float distance = std::abs(segment.start + segment.width / 2 - g.pointer) / kZoomReach;
         if (distance >= 1) continue;
         float swell = std::cos(distance * std::numbers::pi_v<float> / 2);
-        segment.zoom += kZoomGain * dock->zoom * swell * swell;
+        segment.zoom += kZoomGain * g.zoom * swell * swell;
     }
-    float anchor = first < last ? std::clamp(dock->pointer, first, last) : 0, x = 0, moved = 0;
+    float anchor = first < last ? std::clamp(g.pointer, first, last) : 0, x = 0, moved = 0;
     for (auto& segment : layout.segments) {
         if (anchor >= segment.start) moved = x + std::min(anchor - segment.start, segment.width) * segment.zoom;
         segment.x = x;
@@ -2078,27 +1985,27 @@ void Arrange(Layout& layout) {
 }
 
 Layout ChooseLayout(float available) {
-    if (g.collapsed && !dock->peek) return LayoutAt(kFoldedLevel);
+    if (g.collapsed && !g.peek) return LayoutAt(kFoldedLevel);
     int level = g.level;
     while (level < kFoldedLevel - 1 && LayoutAt(level).width > available) level++;
     return LayoutAt(level);
 }
 
 // The dock is centered, so while its width changes both sides close in on the content.
-float ContentLeft() { return kZoomPad + kGripW + (dock->shown - dock->layout.width) / 2; }
+float ContentLeft() { return kZoomPad + kGripW + (g.shown - g.layout.width) / 2; }
 
-// The visible dock within its window, wider than dock->shown while icons are swollen.
+// The visible dock within its window, wider than g.shown while icons are swollen.
 D2D1_RECT_F Panel() {
-    const auto& segments = dock->layout.segments;
+    const auto& segments = g.layout.segments;
     const auto& last = segments.back();
-    return {kZoomPad + segments.front().x, kZoomRise, kZoomPad + dock->shown + last.End() - (last.start + last.width),
-            kZoomRise + dock->shownH};
+    return {kZoomPad + segments.front().x, kZoomRise, kZoomPad + g.shown + last.End() - (last.start + last.width),
+            kZoomRise + g.shownH};
 }
 
 // The dock is worked out as if it lay at the bottom: a place along it, and a depth towards the screen edge.
 // These turn that into a point in its window and back.
 D2D1_POINT_2F ToWindow(float along, float depth) {
-    if (g.side == Side::Left) return {kZoomRise + dock->shownH - depth, along};
+    if (g.side == Side::Left) return {kZoomRise + g.shownH - depth, along};
     return g.side == Side::Right ? D2D1::Point2F(depth, along) : D2D1::Point2F(along, depth);
 }
 
@@ -2108,8 +2015,8 @@ D2D1_RECT_F ToWindow(const D2D1_RECT_F& r) {
 }
 
 D2D1_POINT_2F FromWindow(POINT at) {
-    float x = at.x / dock->scale, y = at.y / dock->scale;
-    if (g.side == Side::Left) return {y, kZoomRise + dock->shownH - x};
+    float x = at.x / g.scale, y = at.y / g.scale;
+    if (g.side == Side::Left) return {y, kZoomRise + g.shownH - x};
     return g.side == Side::Right ? D2D1::Point2F(y, x) : D2D1::Point2F(x, y);
 }
 
@@ -2141,24 +2048,24 @@ std::vector<Reading> Readings() {
 }
 
 void DrawMini() {
-    const bool folded = dock->layout.level == kFoldedLevel;
+    const bool folded = g.layout.level == kFoldedLevel;
     const float low = folded ? 6.0f : 17.0f, high = (folded ? kFoldedH : kBarHeight) - low;
     float at = kMiniPad;
     for (auto& reading : Readings()) {
         float filled = (high - low) * reading.Part();
         if (Vertical()) {
-            dock->bar.Fill({low, at, high, at + kMiniBar}, 2, Ink(0.18f));
-            if (filled >= 1) dock->bar.Fill({low, at, low + filled, at + kMiniBar}, 2, reading.Color());
+            g.bar.Fill({low, at, high, at + kMiniBar}, 2, Ink(0.18f));
+            if (filled >= 1) g.bar.Fill({low, at, low + filled, at + kMiniBar}, 2, reading.Color());
         } else {
-            dock->bar.Fill({at, low, at + kMiniBar, high}, 2, Ink(0.18f));
-            if (filled >= 1) dock->bar.Fill({at, high - filled, at + kMiniBar, high}, 2, reading.Color());
+            g.bar.Fill({at, low, at + kMiniBar, high}, 2, Ink(0.18f));
+            if (filled >= 1) g.bar.Fill({at, high - filled, at + kMiniBar, high}, 2, reading.Color());
         }
         at += kMiniBar + kMiniGap;
     }
 }
 
 void DrawRing(D2D1_POINT_2F center, float part, D2D1_COLOR_F color) {
-    auto& s = dock->bar;
+    auto& s = g.bar;
     s.brush->SetColor(Ink(0.14f));
     s.rt->DrawEllipse({center, kRing, kRing}, s.brush.Get(), 4);
     if (part < 0.01f) return;
@@ -2181,41 +2088,41 @@ void DrawStats() {
     for (auto& reading : Readings()) {
         auto center = Vertical() ? D2D1::Point2F(kBarHeight / 2, at + 24) : D2D1::Point2F(at + kRingW / 2, 26);
         DrawRing(center, reading.Part(), reading.Color());
-        dock->bar.Text(reading.percent < 0 ? L"–" : std::format(L"{:.0f}", reading.percent), g.figure.Get(),
+        g.bar.Text(reading.percent < 0 ? L"–" : std::format(L"{:.0f}", reading.percent), g.figure.Get(),
                    {center.x - kRing, center.y - 10, center.x + kRing, center.y + 10}, Ink(0.95f));
-        dock->bar.Text(reading.name, g.note.Get(), {center.x - 28, center.y + 21, center.x + 28, center.y + 35}, Ink(0.92f));
+        g.bar.Text(reading.name, g.note.Get(), {center.x - 28, center.y + 21, center.x + 28, center.y + 35}, Ink(0.92f));
         at += Vertical() ? kRingH : kRingW;
     }
 }
 
 void DrawSeparator(float x, float y) {
     float w = Vertical() ? 18.0f : 0.5f, h = Vertical() ? 0.5f : 18.0f;
-    dock->bar.Fill({x - w, y - h, x + w, y + h}, 0.5f, Ink(0.22f));
+    g.bar.Fill({x - w, y - h, x + w, y + h}, 0.5f, Ink(0.22f));
 }
 
 // Looks like any other separator until it is of use.
 void DrawPlus(float x, float y) {
-    bool active = dock->hover == kPlus || dock->drop == kPlus;
-    if (!active && dock->drop == kNone && dock->dropGap == kNone) return DrawSeparator(x, y);
+    bool active = g.hover == kPlus || g.drop == kPlus;
+    if (!active && g.drop == kNone && g.dropGap == kNone) return DrawSeparator(x, y);
     float w = Vertical() ? 17 : kPlusW / 2, h = Vertical() ? kPlusW / 2 : 17;
-    dock->bar.Fill({x - w, y - h, x + w, y + h}, 8, Ink(active ? 0.24f : 0.10f));
-    dock->bar.Plus(x, y, 6, Ink(active ? 1.0f : 0.7f));
+    g.bar.Fill({x - w, y - h, x + w, y + h}, 8, Ink(active ? 0.24f : 0.10f));
+    g.bar.Plus(x, y, 6, Ink(active ? 1.0f : 0.7f));
 }
 
 constexpr D2D1_RECT_F kTile{(kSlot - kApp) / 2, kIconBottom - kApp, (kSlot + kApp) / 2, kIconBottom};
 constexpr float kTileRadius = 11;
 
 void DrawPlace(int index, bool zoomed) {
-    auto& s = dock->bar;
+    auto& s = g.bar;
     const auto& group = g.groups[index];
     auto draw = [&](const Item& item, float x, float y, float size) {
-        auto& icon = zoomed ? IconsOf(item).zoomed : IconsOf(item).rest;
+        auto& icon = zoomed ? item.zoomed : item.rest;
         if (icon) s.rt->DrawBitmap(icon.Get(), D2D1::RectF(x, y, x + size, y + size), item.path == g.dragged ? 0.35f : 1.0f);
     };
     if (group.single) {
         draw(group.items[0], kTile.left, kTile.top, kApp);
     } else {
-        s.Fill(kTile, kTileRadius, D2D1::ColorF(group.color, index == OpenHere() ? 1.0f : 0.85f));
+        s.Fill(kTile, kTileRadius, D2D1::ColorF(group.color, index == g.popupGroup ? 1.0f : 0.85f));
         // Four icons fit; running apps take precedence so an open one is always in sight.
         std::vector<const Item*> preview;
         for (bool running : {true, false})
@@ -2224,7 +2131,7 @@ void DrawPlace(int index, bool zoomed) {
         for (int n = 0; n < std::min(Count(preview), 4); n++)
             draw(*preview[n], kTile.left + 4 + (n % 2) * (kMini + 2), kTile.top + 4 + (n / 2) * (kMini + 2), kMini);
     }
-    if (index == dock->drop) {
+    if (index == g.drop) {
         s.brush->SetColor(Ink(0.95f));
         s.rt->DrawRoundedRectangle({kTile, kTileRadius, kTileRadius}, s.brush.Get(), 2.5f);
     }
@@ -2232,12 +2139,12 @@ void DrawPlace(int index, bool zoomed) {
 
 void DrawOpenApp(const OpenApp& app, bool zoomed) {
     if (std::ranges::count(app.windows, g.front))
-        dock->bar.Fill({kTile.left - 4, kTile.top - 3, kTile.right + 4, kTile.bottom + 3}, kTileRadius + 2, Ink(0.24f));
-    if (auto& icon = zoomed ? IconsOf(app).zoomed : IconsOf(app).rest) dock->bar.rt->DrawBitmap(icon.Get(), kTile);
+        g.bar.Fill({kTile.left - 4, kTile.top - 3, kTile.right + 4, kTile.bottom + 3}, kTileRadius + 2, Ink(0.24f));
+    if (auto& icon = zoomed ? app.zoomed : app.icon) g.bar.rt->DrawBitmap(icon.Get(), kTile);
 }
 
 void DrawClock() {
-    auto& s = dock->bar;
+    auto& s = g.bar;
     wchar_t half[16]{}, time[64]{}, date[64]{};
     GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, L"h:mm", time, 64);
     if (Vertical()) {
@@ -2258,12 +2165,12 @@ bool Exists(int code) { return code <= kOpen ? kOpen - code < Count(g.openApps) 
 
 // Draws one part of the dock, upright, with its own top left corner at zero.
 void DrawSegment(const Segment& segment) {
-    auto& s = dock->bar;
-    const float w = Vertical() ? dock->layout.height : segment.width, h = Vertical() ? segment.width : dock->layout.height;
+    auto& s = g.bar;
+    const float w = Vertical() ? g.layout.height : segment.width, h = Vertical() ? segment.width : g.layout.height;
     const D2D1_RECT_F box{0, 0, w, h};
     const int code = segment.code;
     const bool zoomed = segment.zoom > 1.02f;
-    if (!segment.grows && code != kNone && code != kPlus && code == dock->hover && dock->layout.level != kFoldedLevel)
+    if (!segment.grows && code != kNone && code != kPlus && code == g.hover && g.layout.level != kFoldedLevel)
         s.Fill(Vertical() ? D2D1::RectF(6, 0, w - 6, h) : D2D1::RectF(0, 6, w, h - 6), 12, Ink(0.12f));
     if (code >= 0) {
         DrawPlace(code, zoomed);
@@ -2286,7 +2193,7 @@ void DrawSegment(const Segment& segment) {
         s.rt->DrawEllipse({lens, 9, 9}, s.brush.Get(), 3);
         s.rt->DrawLine({lens.x + 7, lens.y + 7}, {lens.x + 14, lens.y + 14}, s.brush.Get(), 3.5f, g.round.Get());
     } else if (code == kStats) {
-        if (dock->layout.level == 0) DrawStats();
+        if (g.layout.level == 0) DrawStats();
         else DrawMini();
     } else if (code == kTray) {
         s.Text(L"\uE70E", g.glyph.Get(), box, Ink(0.8f));
@@ -2340,61 +2247,60 @@ std::wstring TipText(int code) {
 
 // What is under the pointer, floating beside it.
 void UpdateTip() {
-    auto name = TipText(dock->hover);
-    auto place = std::ranges::find(dock->layout.segments, dock->hover, &Segment::code);
-    if (name.empty() || g.popupGroup >= 0 || g.menuOpen || g.reordering || place == dock->layout.segments.end()) {
-        ShowWindow(dock->tip.hwnd, SW_HIDE);
+    auto name = TipText(g.hover);
+    auto place = std::ranges::find(g.layout.segments, g.hover, &Segment::code);
+    if (name.empty() || g.popupGroup >= 0 || g.menuOpen || g.reordering || place == g.layout.segments.end()) {
+        ShowWindow(g.tip.hwnd, SW_HIDE);
         return;
     }
     const auto text = TextSize(name, g.body.Get());
     float width = text.width + 26, height = text.height + 12;
-    SIZE size{std::lround(width * dock->ui), std::lround(height * dock->ui)};
+    SIZE size{std::lround(width * g.ui), std::lround(height * g.ui)};
     auto icon = ToWindow(ContentLeft() + place->Center(), kZoomRise + kIconBottom - (kIconBottom - 6) * place->zoom);
-    long gap = std::lround(12 * dock->ui);
-    POINT position{dock->barRect.left + std::lround(icon.x * dock->scale),
-                   dock->barRect.top + std::lround(icon.y * dock->scale)};
+    long gap = std::lround(12 * g.ui);
+    POINT position{g.barRect.left + std::lround(icon.x * g.scale), g.barRect.top + std::lround(icon.y * g.scale)};
     position.x += g.side == Side::Left ? gap : g.side == Side::Right ? -gap - size.cx : -size.cx / 2;
     position.y -= Vertical() ? size.cy / 2 : gap + size.cy;
-    dock->tip.Begin(size, dock->ui);
-    dock->tip.rt->Clear(D2D1::ColorF(0, 0.0f));
-    dock->tip.Fill({0, 0, width, height}, 9, g.light ? D2D1::ColorF(0xFAFAFA, 0.97f) : D2D1::ColorF(0x3A3A3F, 0.97f));
-    dock->tip.Text(name, g.body.Get(), {4, 0, width - 4, height}, Ink(0.95f));
-    dock->tip.End(position);
-    if (!IsWindowVisible(dock->tip.hwnd))
-        SetWindowPos(dock->tip.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    g.tip.Begin(size, g.ui);
+    g.tip.rt->Clear(D2D1::ColorF(0, 0.0f));
+    g.tip.Fill({0, 0, width, height}, 9, g.light ? D2D1::ColorF(0xFAFAFA, 0.97f) : D2D1::ColorF(0x3A3A3F, 0.97f));
+    g.tip.Text(name, g.body.Get(), {4, 0, width - 4, height}, Ink(0.95f));
+    g.tip.End(position);
+    if (!IsWindowVisible(g.tip.hwnd))
+        SetWindowPos(g.tip.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 void DrawBar() {
-    auto& s = dock->bar;
-    Arrange(dock->layout);
-    s.Begin({dock->barRect.right - dock->barRect.left, dock->barRect.bottom - dock->barRect.top}, dock->scale);
+    auto& s = g.bar;
+    Arrange(g.layout);
+    s.Begin({g.barRect.right - g.barRect.left, g.barRect.bottom - g.barRect.top}, g.scale);
     s.rt->SetTransform(D2D1::Matrix3x2F::Identity());
     s.rt->Clear(D2D1::ColorF(0, 0.0f));
     const auto panel = Panel();
     const D2D1_RECT_F inner = ToWindow({panel.left + 0.5f, panel.top + 0.5f, panel.right - 0.5f, panel.bottom - 0.5f});
-    const float radius = std::min(20.0f, dock->shownH / 2);
+    const float radius = std::min(20.0f, g.shownH / 2);
     FillPanel(s, inner, radius);
     s.brush->SetColor(Ink(0.2f));
     s.rt->DrawRoundedRectangle({inner, radius, radius}, s.brush.Get(), 1);
 
     // The arrow that folds the dock stays out of sight until the pointer is near.
-    if (g.collapsed || dock->hover != kNone || g.resizing) {
-        bool grip = dock->hover == kGrip || dock->hover == kEdge || dock->hover == kTop || g.resizing;
-        float middle = (panel.top + panel.bottom) / 2, reach = std::min(5.0f, dock->shownH / 5);
+    if (g.collapsed || g.hover != kNone || g.resizing) {
+        bool grip = g.hover == kGrip || g.hover == kEdge || g.hover == kTop || g.resizing;
+        float middle = (panel.top + panel.bottom) / 2, reach = std::min(5.0f, g.shownH / 5);
         float tip = panel.left + (g.collapsed ? 6.0f : kGripW - 4), tail = panel.left + (g.collapsed ? kGripW - 4 : 6.0f);
         s.Line(ToWindow(tail, middle - reach), ToWindow(tip, middle), 1.5f, Ink(grip ? 1.0f : 0.45f));
         s.Line(ToWindow(tip, middle), ToWindow(tail, middle + reach), 1.5f, Ink(grip ? 1.0f : 0.45f));
     }
 
     // Swollen icons rise above the panel, so clip only while the dock itself is changing size.
-    bool moving = dock->shown != dock->layout.width || dock->shownH != dock->layout.height;
+    bool moving = g.shown != g.layout.width || g.shownH != g.layout.height;
     if (moving)
         s.rt->PushAxisAlignedClip(ToWindow({panel.left + kGripW, panel.top, panel.right, panel.bottom}),
                                   D2D1_ANTIALIAS_MODE_ALIASED);
-    const float left = ContentLeft(), top = kZoomRise + dock->shownH - dock->layout.height;
+    const float left = ContentLeft(), top = kZoomRise + g.shownH - g.layout.height;
     // Open apps lie in a tray of their own.
     float trayStart = 0, trayEnd = 0;
-    for (auto& segment : dock->layout.segments) {
+    for (auto& segment : g.layout.segments) {
         if (segment.code > kOpen || !Exists(segment.code)) continue;
         if (trayEnd == 0) trayStart = segment.x;
         trayEnd = segment.End();
@@ -2402,13 +2308,13 @@ void DrawBar() {
     if (trayEnd > 0) s.Fill(ToWindow({left + trayStart, top + 3, left + trayEnd, top + kBarHeight - 3}), 15, Ink(0.17f));
 
     using Matrix = D2D1::Matrix3x2F;
-    for (auto& segment : dock->layout.segments) {
+    for (auto& segment : g.layout.segments) {
         if (!Exists(segment.code)) continue;
         const D2D1_SIZE_F zoom{segment.zoom, segment.zoom};
         if (Vertical()) {
             // An icon is drawn in a place kSlot wide and kBarHeight high; upright those trade places.
             constexpr float depth = kIconBottom - kApp / 2;
-            auto corner = ToWindow({0, top, 0, top + dock->layout.height});
+            auto corner = ToWindow({0, top, 0, top + g.layout.height});
             bool mirrored = g.side == Side::Left;
             float across = mirrored ? kBarHeight - depth : depth, fixed = mirrored ? kBarHeight - kIconBottom : kIconBottom;
             s.rt->SetTransform((segment.grows ? Matrix::Translation(across - kSlot / 2, kSlot / 2 - depth) : Matrix::Identity()) *
@@ -2419,47 +2325,42 @@ void DrawBar() {
         DrawSegment(segment);
     }
     s.rt->SetTransform(Matrix::Identity());
-    for (auto& segment : dock->layout.segments) {
+    for (auto& segment : g.layout.segments) {
         if ((segment.code >= 0 || segment.code <= kOpen) && Exists(segment.code)) {
             // One dot for a place that is open; among the open apps, one for every window up to three.
             const int dots = std::min(Count(WindowsAt(segment.code)), segment.code <= kOpen ? 3 : 1);
             for (int i = 0; i < dots; i++)
                 DrawRunning(s, ToWindow(left + segment.Center() + (i - (dots - 1) / 2.0f) * 7, top + kIconBottom + 6));
         }
-        bool after = dock->dropGap == Count(g.groups) ? segment.code == kPlus : segment.code == dock->dropGap;
+        bool after = g.dropGap == Count(g.groups) ? segment.code == kPlus : segment.code == g.dropGap;
         float x = left + segment.x;
-        if (dock->dropGap >= 0 && after)
+        if (g.dropGap >= 0 && after)
             s.Fill(ToWindow({x - 1.5f, top + kTile.top, x + 1.5f, top + kTile.bottom}), 1.5f, Tint(kAccent));
     }
     if (moving) s.rt->PopAxisAlignedClip();
-    // Nothing may stick out onto the next screen, least of all while the dock slides away.
-    const RECT& whole = dock->barRect;
-    const RECT part = s.End({whole.left, whole.top}, dock->monitor);
-    const float x = static_cast<float>(whole.left - part.left), y = static_cast<float>(whole.top - part.top), scale = dock->scale;
-    s.behind.Shape(part, {x + inner.left * scale, y + inner.top * scale, x + inner.right * scale, y + inner.bottom * scale},
-                   radius * scale);
+    // Nothing may stick out onto a screen below, least of all while the dock slides away.
+    const RECT part = s.End({g.barRect.left, g.barRect.top}, g.monitor);
+    const float x = static_cast<float>(g.barRect.left - part.left), y = static_cast<float>(g.barRect.top - part.top);
+    s.behind.Shape(part, {x + inner.left * g.scale, y + inner.top * g.scale, x + inner.right * g.scale,
+                          y + inner.bottom * g.scale}, radius * g.scale);
     s.behind.Follow(g.blur);
     UpdateTip();
 }
 
-void DrawBars() { EachDock(DrawBar); }
-
 void PlaceBar() {
-    long length = std::lround((dock->shown + 2 * kZoomPad) * dock->scale);
-    long depth = std::lround((dock->shownH + kZoomRise) * dock->scale);
-    long away = std::lround(dock->slide * (dock->shownH * dock->scale + 2 * kDockMargin * dock->ui));
-    const RECT& screen = dock->monitor;
-    dock->center = Vertical() ? (screen.top + screen.bottom) / 2 : (screen.left + screen.right) / 2;
-    long from = dock->center - length / 2, to = from + length;
-    if (g.side == Side::Left) dock->barRect = {dock->edge - away, from, dock->edge - away + depth, to};
-    else if (g.side == Side::Right) dock->barRect = {dock->edge + away - depth, from, dock->edge + away, to};
-    else dock->barRect = {from, dock->edge + away - depth, to, dock->edge + away};
+    long length = std::lround((g.shown + 2 * kZoomPad) * g.scale), depth = std::lround((g.shownH + kZoomRise) * g.scale);
+    long away = std::lround(g.slide * (g.shownH * g.scale + 2 * kDockMargin * g.ui));
+    g.dockCenter = Vertical() ? (g.monitor.top + g.monitor.bottom) / 2 : (g.monitor.left + g.monitor.right) / 2;
+    long from = g.dockCenter - length / 2, to = from + length;
+    if (g.side == Side::Left) g.barRect = {g.dockEdge - away, from, g.dockEdge - away + depth, to};
+    else if (g.side == Side::Right) g.barRect = {g.dockEdge + away - depth, from, g.dockEdge + away, to};
+    else g.barRect = {from, g.dockEdge + away - depth, to, g.dockEdge + away};
     DrawBar();
 }
 
 // In a full-screen app the dock is out of the way in every mode. While its settings are open it shows what they do.
 bool OutOfWay() {
-    return (dock->fullscreen || (g.mode == Mode::Hidden && !IsWindowVisible(g.settings.hwnd))) && !dock->revealed;
+    return (g.fullscreen || (g.mode == Mode::Hidden && !IsWindowVisible(g.settings.hwnd))) && !g.revealed;
 }
 
 // Moves a value part of the way, slower as it gets close; true once it is there.
@@ -2470,55 +2371,54 @@ bool Ease(float& value, float target) {
 }
 
 void StepSlide() {
-    if (Ease(dock->slide, OutOfWay() ? 1.0f : 0.0f)) KillTimer(dock->bar.hwnd, kTimerSlide);
+    if (Ease(g.slide, OutOfWay() ? 1.0f : 0.0f)) KillTimer(g.bar.hwnd, kTimerSlide);
     PlaceBar();
-    if (dock->slide == 1) ShowWindow(dock->bar.hwnd, SW_HIDE);
+    if (g.slide == 1) ShowWindow(g.bar.hwnd, SW_HIDE);
 }
 
 void ZoomTo(float amount) {
-    if (dock->zoomTo == amount) return;
-    dock->zoomTo = amount;
-    SetTimer(dock->bar.hwnd, kTimerZoom, 10, nullptr);
+    if (g.zoomTo == amount) return;
+    g.zoomTo = amount;
+    SetTimer(g.bar.hwnd, kTimerZoom, 10, nullptr);
 }
 
 void StepZoom() {
-    if (Ease(dock->zoom, dock->zoomTo)) KillTimer(dock->bar.hwnd, kTimerZoom);
+    if (Ease(g.zoom, g.zoomTo)) KillTimer(g.bar.hwnd, kTimerZoom);
     DrawBar();
 }
 
 void SetTarget(const Layout& next) {
-    bool visible = IsWindowVisible(dock->bar.hwnd);
-    if (visible && next.level == dock->target.level && next.width == dock->target.width) {
-        if (dock->shown == next.width) dock->layout = next;  // Sections may shift without a width change.
+    bool visible = IsWindowVisible(g.bar.hwnd);
+    if (visible && next.level == g.target.level && next.width == g.target.width) {
+        if (g.shown == next.width) g.layout = next;  // Sections may shift without a width change.
         return;
     }
-    dock->target = next;
+    g.target = next;
     BOOL animated = TRUE;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animated, 0);
     if (!visible || !animated) {
-        KillTimer(dock->bar.hwnd, kTimerAnimate);
-        dock->layout = next;
-        dock->shown = next.width;
-        dock->shownH = next.height;
+        KillTimer(g.bar.hwnd, kTimerAnimate);
+        g.layout = next;
+        g.shown = next.width;
+        g.shownH = next.height;
         return;
     }
-    if (next.width > dock->layout.width) dock->layout = next;
-    dock->fromW = dock->shown;
-    dock->fromH = dock->shownH;
-    dock->animateStart = GetTickCount64();
-    SetTimer(dock->bar.hwnd, kTimerAnimate, 10, nullptr);
+    if (next.width > g.layout.width) g.layout = next;
+    g.fromW = g.shown;
+    g.fromH = g.shownH;
+    g.animateStart = GetTickCount64();
+    SetTimer(g.bar.hwnd, kTimerAnimate, 10, nullptr);
 }
 
 void Animate() {
-    const float progress = std::min(1.0f, (GetTickCount64() - dock->animateStart) / 180.0f);
-    const float eased = 1 - std::pow(1 - progress, 3.0f);
-    dock->shown = dock->fromW + (dock->target.width - dock->fromW) * eased;
-    dock->shownH = dock->fromH + (dock->target.height - dock->fromH) * eased;
+    float progress = std::min(1.0f, (GetTickCount64() - g.animateStart) / 180.0f), eased = 1 - std::pow(1 - progress, 3.0f);
+    g.shown = g.fromW + (g.target.width - g.fromW) * eased;
+    g.shownH = g.fromH + (g.target.height - g.fromH) * eased;
     if (progress >= 1) {
-        KillTimer(dock->bar.hwnd, kTimerAnimate);
-        dock->layout = dock->target;
-        dock->shown = dock->target.width;
-        dock->shownH = dock->target.height;
+        KillTimer(g.bar.hwnd, kTimerAnimate);
+        g.layout = g.target;
+        g.shown = g.target.width;
+        g.shownH = g.target.height;
     }
     PlaceBar();
 }
@@ -2614,150 +2514,93 @@ void StartGuard() {
 // Keeps maximised windows clear of a pinned dock, the same way the taskbar does. In the other modes the
 // registration stays, with no height, because it also reports full-screen apps.
 void Reserve(float height) {
-    long margin = std::lround(kDockMargin * dock->ui);
-    long wanted = g.mode == Mode::Pinned ? std::lround(height * dock->scale) + 2 * margin : 0;
+    long margin = std::lround(kDockMargin * g.ui);
+    long wanted = g.mode == Mode::Pinned ? std::lround(height * g.scale) + 2 * margin : 0;
     auto edgeOf = [&](const RECT& r) {
         return g.side == Side::Left ? r.left + margin : (g.side == Side::Right ? r.right : r.bottom) - margin;
     };
     if (!g.tray) {
-        dock->edge = edgeOf(dock->monitor);
+        g.dockEdge = edgeOf(g.monitor);
         return;
     }
-    const bool settled = wanted == dock->reserved && EqualRect(&dock->monitor, &dock->reservedOn);
-    if (dock->appBar && (g.resizing || dock->peek || settled)) return;
+    if (g.appBar && (g.resizing || g.peek || (wanted == g.reserved && EqualRect(&g.monitor, &g.reservedOn)))) return;
     APPBARDATA data{sizeof(data)};
-    data.hWnd = dock->bar.hwnd;
+    data.hWnd = g.bar.hwnd;
     data.uCallbackMessage = kMsgAppBar;
-    if (!dock->appBar) dock->appBar = SHAppBarMessage(ABM_NEW, &data) != 0;
+    if (!g.appBar) g.appBar = SHAppBarMessage(ABM_NEW, &data) != 0;
     data.uEdge = g.side == Side::Left ? ABE_LEFT : g.side == Side::Right ? ABE_RIGHT : ABE_BOTTOM;
-    data.rc = dock->monitor;
+    data.rc = g.monitor;
     for (DWORD message : {ABM_QUERYPOS, ABM_SETPOS}) {
         if (g.side == Side::Left) data.rc.right = data.rc.left + wanted;
         else if (g.side == Side::Right) data.rc.left = data.rc.right - wanted;
         else data.rc.top = data.rc.bottom - wanted;
         SHAppBarMessage(message, &data);
     }
-    dock->reserved = wanted;
-    dock->reservedOn = dock->monitor;
-    dock->edge = edgeOf(data.rc);
-}
-
-Dock* MakeDock();
-
-void Release() {
-    APPBARDATA data{sizeof(data)};
-    data.hWnd = dock->bar.hwnd;
-    if (std::exchange(dock->appBar, false)) SHAppBarMessage(ABM_REMOVE, &data);
-}
-
-// Puts away the dock of a screen that is gone.
-void PutAway() {
-    ClosePopupHere();
-    for (UINT_PTR timer : {kTimerAnimate, kTimerShrink, kTimerZoom, kTimerEdge, kTimerSlide}) KillTimer(dock->bar.hwnd, timer);
-    ShowWindow(dock->bar.hwnd, SW_HIDE);
-    ShowWindow(dock->tip.hwnd, SW_HIDE);
-    Release();
-    if (g.popupDock == dock) g.popupDock = Main();
-    if (g.settingsDock == dock) g.settingsDock = Main();
-    dock->screen = nullptr;
-    dock->peek = dock->watching = dock->revealed = false;
-    dock->zoom = dock->zoomTo = dock->slide = 0;
-}
-
-// Sees to it that every screen has a dock.
-void MatchScreens() {
-    const auto screens = Screens();
-    if (screens.empty()) return;  // All of them asleep.
-    for (int i = 0; i < std::max(Count(screens), Count(g.docks)); i++) {
-        On on(i < Count(g.docks) ? g.docks[i].get() : MakeDock());
-        if (i < Count(screens)) {
-            dock->screen = screens[i].handle;
-            dock->monitor = screens[i].area;
-            dock->ui = screens[i].scaling;
-        } else if (dock->screen) {
-            PutAway();
-        }
-    }
-}
-
-// Gets the dock out of the way when it should be. False when it is out of sight, with nothing to draw.
-bool InSight() {
-    // Windows does not say which screen its report is about.
-    dock->fullscreen = GetSystemMetrics(SM_CMONITORS) > 1 ? Covered() : g.fullscreen;
-    if (bool watch = dock->fullscreen || g.mode == Mode::Hidden; watch != dock->watching) {
-        dock->watching = watch;
-        dock->revealed = false;
-        dock->edgeTicks = 0;
-        if (watch) SetTimer(dock->bar.hwnd, kTimerEdge, kEdgeInterval, nullptr);
-        else KillTimer(dock->bar.hwnd, kTimerEdge);
-    }
-    if (OutOfWay()) {
-        ClosePopupHere();
-        if (dock->fullscreen) dock->slide = 1;  // Off a full-screen app at once.
-        if (dock->slide == 1) {
-            ShowWindow(dock->bar.hwnd, SW_HIDE);
-            ShowWindow(dock->tip.hwnd, SW_HIDE);
-            return !dock->appBar;  // A new one still has to register.
-        }
-    }
-    return true;
-}
-
-// The length of the screen edge the dock is on.
-long Room() {
-    const RECT& screen = dock->monitor;
-    return Vertical() ? screen.bottom - screen.top : screen.right - screen.left;
-}
-
-void Measure() {
-    if (!g.resizing) {
-        // More apps than fit at any width make everything smaller, in steps so that icons are not loaded again each time.
-        const float fit = (Room() / (dock->ui * g.size) - 2 * kEdgeGap) / LayoutAt(kFoldedLevel - 1).width;
-        dock->fit = std::clamp(std::floor(fit * 20) / 20, 0.3f, 1.0f);
-    }
-    dock->scale = dock->ui * g.size * dock->fit;
-    if (const Sizing sizing{dock->ui, dock->scale}; sizing != dock->sizing && !g.resizing) {
-        ClosePopupHere();
-        dock->sizing = sizing;
-    }
-}
-
-void Place() {
-    Layout next = ChooseLayout(Room() / dock->scale - 2 * kEdgeGap);
-    if (next.level == kFoldedLevel) ClosePopupHere();
-    Reserve(next.height);
-    SetTarget(next);
-    PlaceBar();
-    if (dock->slide != (OutOfWay() ? 1.0f : 0.0f)) SetTimer(dock->bar.hwnd, kTimerSlide, 10, nullptr);
-    if (!IsWindowVisible(dock->bar.hwnd) && !(OutOfWay() && dock->slide == 1))
-        SetWindowPos(dock->bar.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    g.reserved = wanted;
+    g.reservedOn = g.monitor;
+    g.dockEdge = edgeOf(data.rc);
 }
 
 void Refresh() {
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (tray != g.tray) {  // First run, or Explorer restarted and knows nothing about the docks.
+    if (tray != g.tray) {  // First run, or Explorer restarted and knows nothing about the dock.
         g.tray = tray;
-        for (auto& each : g.docks) each->appBar = false;
+        g.appBar = false;
         if (tray && !g.showTaskbar) TakeOverTaskbar();
     }
     if (!g.showTaskbar) HideTaskbars();
-    MatchScreens();
-    std::vector<Dock*> docks;
-    EachDock([&] {
-        if (InSight()) docks.push_back(dock);
-    });
-    if (docks.empty()) return;
-    g.light = ReadSetting(L"SystemUsesLightTheme", 0, kThemeKey) != 0;
-    UpdateWindows();
-    auto each = [&](void (*act)()) {
-        for (Dock* next : docks) {
-            On on(next);
-            act();
+    const HMONITOR screen = HomeScreen();
+    const RECT area = AreaOf(screen);
+    if (IsRectEmpty(&area)) return;  // All of them asleep.
+    g.monitor = area;
+    if (const float ui = ScalingOf(screen); ui != g.ui) {
+        g.ui = ui;
+        g.iconScale = 0;
+    }
+    // Windows does not say which screen its report is about.
+    g.fullscreen = GetSystemMetrics(SM_CMONITORS) > 1 ? Covered() : g.reported;
+    if (bool watch = g.fullscreen || g.mode == Mode::Hidden; watch != g.watching) {
+        g.watching = watch;
+        g.revealed = false;
+        g.edgeTicks = 0;
+        if (watch) SetTimer(g.bar.hwnd, kTimerEdge, kEdgeInterval, nullptr);
+        else KillTimer(g.bar.hwnd, kTimerEdge);
+    }
+    if (OutOfWay()) {
+        ClosePopup();
+        if (g.fullscreen) g.slide = 1;  // Off a full-screen app at once.
+        if (g.slide == 1) {
+            ShowWindow(g.bar.hwnd, SW_HIDE);
+            ShowWindow(g.tip.hwnd, SW_HIDE);
+            if (g.appBar) return;  // Nothing to draw, but a first run still has to register.
         }
-    };
-    each(Measure);
-    LoadIcons();
-    each(Place);
+    }
+    g.scale = g.ui * g.size * g.fit;
+    g.light = ReadSetting(L"SystemUsesLightTheme", 0, kThemeKey) != 0;
+    if (g.scale != g.iconScale && !g.resizing) {
+        ClosePopup();
+        g.iconScale = g.scale;
+        g.groups.clear();  // Every icon is needed in the new size.
+        g.openApps.clear();
+        LoadGroups();
+    }
+    UpdateWindows();
+    long room = Vertical() ? g.monitor.bottom - g.monitor.top : g.monitor.right - g.monitor.left;
+    // More apps than fit at any width make everything smaller, in steps so that icons are not loaded again each time.
+    float fit = (room / (g.ui * g.size) - 2 * kEdgeGap) / LayoutAt(kFoldedLevel - 1).width;
+    fit = std::clamp(std::floor(fit * 20) / 20, 0.3f, 1.0f);
+    if (fit != g.fit && !g.resizing) {
+        g.fit = fit;
+        return Refresh();
+    }
+    Layout next = ChooseLayout(room / g.scale - 2 * kEdgeGap);
+    if (next.level == kFoldedLevel) ClosePopup();
+    Reserve(next.height);
+    SetTarget(next);
+    PlaceBar();
+    if (g.slide != (OutOfWay() ? 1.0f : 0.0f)) SetTimer(g.bar.hwnd, kTimerSlide, 10, nullptr);
+    if (!IsWindowVisible(g.bar.hwnd) && !(OutOfWay() && g.slide == 1))
+        SetWindowPos(g.bar.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 // A game that hides the pointer, holds a button or owns the screen is not reaching for the dock.
@@ -2774,22 +2617,21 @@ void WatchEdge() {
     POINT cursor;
     GetCursorPos(&cursor);
     bool edge = false;
-    if (PtInRect(&dock->monitor, cursor)) switch (g.side) {
-        case Side::Bottom: edge = cursor.y >= dock->monitor.bottom - 2; break;
-        case Side::Left: edge = cursor.x < dock->monitor.left + 2; break;
+    if (PtInRect(&g.monitor, cursor)) switch (g.side) {
+        case Side::Bottom: edge = cursor.y >= g.monitor.bottom - 2; break;
+        case Side::Left: edge = cursor.x < g.monitor.left + 2; break;
         // Scroll bars are at the right edge, and dragging one is not reaching for the dock.
-        case Side::Right: edge = cursor.x >= dock->monitor.right - 2 && GetAsyncKeyState(VK_LBUTTON) >= 0; break;
+        case Side::Right: edge = cursor.x >= g.monitor.right - 2 && GetAsyncKeyState(VK_LBUTTON) >= 0; break;
     }
-    bool busy = OpenHere() >= 0 || g.menuOpen || !g.dragged.empty() || GetCapture() == dock->bar.hwnd;
-    bool change = dock->revealed ? !edge && !busy && !PtInRect(&dock->barRect, cursor)
-                                 : edge && !(dock->fullscreen && Playing());
-    dock->edgeTicks = change ? dock->edgeTicks + 1 : 0;
-    if (dock->edgeTicks < (dock->revealed ? 4 : dock->fullscreen || Vertical() ? 3 : 2)) return;
-    dock->edgeTicks = 0;
-    dock->revealed = !dock->revealed;
+    bool busy = g.popupGroup >= 0 || g.menuOpen || !g.dragged.empty() || GetCapture() == g.bar.hwnd;
+    bool change = g.revealed ? !edge && !busy && !PtInRect(&g.barRect, cursor) : edge && !(g.fullscreen && Playing());
+    g.edgeTicks = change ? g.edgeTicks + 1 : 0;
+    if (g.edgeTicks < (g.revealed ? 4 : g.fullscreen || Vertical() ? 3 : 2)) return;
+    g.edgeTicks = 0;
+    g.revealed = !g.revealed;
     // Leaving a full-screen app hides at once in Refresh; here the pointer just moved away, so slide.
-    if (dock->revealed) Refresh();
-    else SetTimer(dock->bar.hwnd, kTimerSlide, 10, nullptr);
+    if (g.revealed) Refresh();
+    else SetTimer(g.bar.hwnd, kTimerSlide, 10, nullptr);
 }
 
 // ---------------------------------------------------------------- dock input
@@ -2799,10 +2641,10 @@ int BarHit(POINT at) {
     const auto panel = Panel();
     const bool inside = x >= panel.left && x < panel.right && y >= panel.top && y < panel.bottom;
     if (inside && x < panel.left + kGripW) return kGrip;
-    if (inside && dock->layout.level == kFoldedLevel) return kStats;
+    if (inside && g.layout.level == kFoldedLevel) return kStats;
     if (inside && x >= panel.right - kEdgeW) return kEdge;
     int code = kNone;
-    for (auto& segment : dock->layout.segments) {
+    for (auto& segment : g.layout.segments) {
         float from = x - ContentLeft() - segment.x;
         if (from < 0 || from >= segment.width * segment.zoom || !Exists(segment.code)) continue;
         // A swollen icon also counts where it sticks out above the panel.
@@ -2822,49 +2664,49 @@ void SaveDockSize() {
 
 void SetCollapsed(bool collapsed) {
     g.collapsed = collapsed;
-    dock->peek = false;
-    KillTimer(dock->bar.hwnd, kTimerShrink);
+    g.peek = false;
+    KillTimer(g.bar.hwnd, kTimerShrink);
     Refresh();
     SaveDockSize();
 }
 
 // Opens a folded dock while something is dragged over it, so it can be dropped on a folder.
 void Peek() {
-    if (!g.collapsed || dock->peek) return;
-    dock->peek = true;
-    dock->outside = 0;
-    SetTimer(dock->bar.hwnd, kTimerShrink, 250, nullptr);
+    if (!g.collapsed || g.peek) return;
+    g.peek = true;
+    g.outside = 0;
+    SetTimer(g.bar.hwnd, kTimerShrink, 250, nullptr);
     Refresh();
 }
 
 void ShrinkWhenLeft() {
     POINT cursor;
     GetCursorPos(&cursor);
-    bool busy = g.popupGroup >= 0 || g.menuOpen || GetCapture() == dock->bar.hwnd;
-    dock->outside = busy || PtInRect(&dock->barRect, cursor) ? 0 : dock->outside + 1;
-    if (dock->outside < 2) return;
-    KillTimer(dock->bar.hwnd, kTimerShrink);
-    dock->peek = false;
+    bool busy = g.popupGroup >= 0 || g.menuOpen || GetCapture() == g.bar.hwnd;
+    g.outside = busy || PtInRect(&g.barRect, cursor) ? 0 : g.outside + 1;
+    if (g.outside < 2) return;
+    KillTimer(g.bar.hwnd, kTimerShrink);
+    g.peek = false;
     Refresh();
 }
 
 // The edge facing the screen sets the thickness; the ends step through the lengths.
 void ResizeTo(POINT at) {
     if (g.press == kTop) {
-        long depth = g.side == Side::Left ? at.x - dock->edge : dock->edge - (g.side == Side::Right ? at.x : at.y);
-        float size = depth / (kBarHeight * dock->ui);
+        long depth = g.side == Side::Left ? at.x - g.dockEdge : g.dockEdge - (g.side == Side::Right ? at.x : at.y);
+        float size = depth / (kBarHeight * g.ui);
         size = std::clamp(std::round(size * 20) / 20, kMinSize, kMaxSize);
         if (size == g.size) return;
         g.size = size;
     } else {
-        float wanted = 2 * std::abs((Vertical() ? at.y : at.x) - dock->center) / dock->scale;
+        float wanted = 2 * std::abs((Vertical() ? at.y : at.x) - g.dockCenter) / g.scale;
         int best = 0;
         for (int level = 1; level <= kFoldedLevel; level++)
             if (std::abs(LayoutAt(level).width - wanted) < std::abs(LayoutAt(best).width - wanted)) best = level;
         bool collapsed = best == kFoldedLevel;
         if (collapsed == g.collapsed && (collapsed || best == g.level)) return;
         g.collapsed = collapsed;
-        dock->peek = false;
+        g.peek = false;
         if (!collapsed) g.level = best;
     }
     Refresh();
@@ -2884,13 +2726,13 @@ void Press(std::initializer_list<WORD> keys) {
 }
 
 void UpdateIme() {
-    if (std::ranges::none_of(g.docks, [](auto& each) { return IsWindowVisible(each->bar.hwnd); })) return;
+    if (!IsWindowVisible(g.bar.hwnd)) return;
     constexpr WPARAM kGetConversionMode = 1;
     DWORD_PTR mode = 0;
     HWND ime = ImmGetDefaultIMEWnd(GetForegroundWindow());
     if (!ime || !SendMessageTimeoutW(ime, WM_IME_CONTROL, kGetConversionMode, 0, SMTO_ABORTIFHUNG, 40, &mode)) return;
     bool hangul = (mode & IME_CMODE_NATIVE) != 0;
-    if (std::exchange(g.hangul, hangul) != hangul) DrawBars();
+    if (std::exchange(g.hangul, hangul) != hangul) DrawBar();
 }
 
 void DeleteGroup(const fs::path& path) {
@@ -2899,7 +2741,7 @@ void DeleteGroup(const fs::path& path) {
     auto& group = g.groups[index];
     auto question = std::format(L"'{}' 폴더와 안의 항목 {}개를 휴지통으로 보낼까요?\n원래 앱은 삭제되지 않습니다.",
                                 group.name, group.items.size());
-    if (group.items.empty() || MessageBoxW(dock->bar.hwnd, question.c_str(), L"TaskDeck",
+    if (group.items.empty() || MessageBoxW(g.bar.hwnd, question.c_str(), L"TaskDeck",
                                            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES)
         Recycle(path);
 }
@@ -2932,46 +2774,42 @@ ComPtr<IShellItemArray> DroppedItems(IDataObject* data) {
 // Accepts files and apps from other windows, and shortcuts dragged out of the popup or off the dock.
 class DropTarget final : public IDropTarget {
 public:
-    explicit DropTarget(Dock* own) : dock_(own) {}  // None for the popup.
+    explicit DropTarget(Surface& surface) : surface_(surface) {}
 
     STDMETHODIMP QueryInterface(REFIID id, void** out) override {
         bool known = id == IID_IUnknown || id == IID_IDropTarget;
         *out = known ? this : nullptr;
         return known ? S_OK : E_NOINTERFACE;
     }
-    // Lives as long as the program, so references are not counted.
+    // Lives in wWinMain for the whole run, so references are not counted.
     STDMETHODIMP_(ULONG) AddRef() override { return 1; }
     STDMETHODIMP_(ULONG) Release() override { return 1; }
 
     STDMETHODIMP DragEnter(IDataObject* data, DWORD, POINTL at, DWORD* effect) override {
         items_ = DroppedItems(data);
         if (!helper_) CoCreateInstance(CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&helper_));
-        On on(Here());
         POINT point{at.x, at.y};
         *effect = Track(point, *effect);
-        if (helper_) helper_->DragEnter(OnPopup() ? g.popup.hwnd : dock->bar.hwnd, data, &point, *effect);
+        if (helper_) helper_->DragEnter(surface_.hwnd, data, &point, *effect);
         return S_OK;
     }
     STDMETHODIMP DragOver(DWORD, POINTL at, DWORD* effect) override {
-        On on(Here());
         POINT point{at.x, at.y};
         *effect = Track(point, *effect);
         if (helper_) helper_->DragOver(&point, *effect);
         return S_OK;
     }
     STDMETHODIMP DragLeave() override {
-        On on(Here());
         if (helper_) helper_->DragLeave();
         Mark(kNone);
         items_.Reset();
         return S_OK;
     }
     STDMETHODIMP Drop(IDataObject* data, DWORD, POINTL at, DWORD* effect) override {
-        On on(Here());
         POINT point{at.x, at.y};
         *effect = Track(point, *effect);
         if (helper_) helper_->Drop(data, &point, *effect);
-        const int target = OnPopup() ? g.popupDrop : dock->drop, gap = dock->dropGap;
+        const int target = OnPopup() ? g.popupDrop : g.drop, gap = g.dropGap;
         auto items = std::exchange(items_, nullptr);
         Mark(kNone);
         if (*effect == DROPEFFECT_NONE) return S_OK;
@@ -2993,30 +2831,29 @@ public:
         if (!g.dragged.empty()) MoveItem(g.dragged, directory, index);
         else AddItems(items.Get(), directory, index);
         // Once the drag is over, so that the name box can take the focus.
-        if (!g.nameNext.empty()) PostMessageW(dock->bar.hwnd, kMsgNameFolder, 0, 0);
+        if (!g.nameNext.empty()) PostMessageW(g.bar.hwnd, kMsgNameFolder, 0, 0);
         return S_OK;
     }
 
 private:
-    bool OnPopup() const { return !dock_; }
-    Dock* Here() const { return dock_ ? dock_ : g.popupDock; }
+    bool OnPopup() const { return &surface_ == &g.popup; }
 
     void Mark(int target, int gap = kNone) {
         if (OnPopup()) {
             if (std::exchange(g.popupDrop, target) != target && g.popupGroup >= 0) DrawPopup();
-        } else if (dock->drop != target || dock->dropGap != gap) {
-            dock->drop = target;
-            dock->dropGap = gap;
+        } else if (g.drop != target || g.dropGap != gap) {
+            g.drop = target;
+            g.dropGap = gap;
             DrawBar();
         }
     }
 
     DWORD Track(POINT at, DWORD allowed) {
-        const POINT corner = OnPopup() ? g.popupPos : POINT{dock->barRect.left, dock->barRect.top};
+        const POINT corner = OnPopup() ? g.popupPos : POINT{g.barRect.left, g.barRect.top};
         at = {at.x - corner.x, at.y - corner.y};
         int target = kNone, gap = kNone;
         if (items_ && OnPopup() && g.popupGroup >= 0 && g.view == View::Folder) {
-            float x = at.x / dock->ui - kPopupPad, y = at.y / dock->ui - kPopupPad - kTitleH;
+            float x = at.x / g.ui - kPopupPad, y = at.y / g.ui - kPopupPad - kTitleH;
             int column = std::clamp(static_cast<int>(std::lround(x / kCellW)), 0, g.popupColumns);
             int row = std::max(0, static_cast<int>(y / kCellH));
             target = std::min(row * g.popupColumns + column, Count(g.groups[g.popupGroup].items));
@@ -3026,7 +2863,7 @@ private:
             target = BarHit(at);
             if (target >= 0) {
                 // The middle of a place drops into it, its sides drop beside it.
-                auto place = std::ranges::find(dock->layout.segments, target, &Segment::code);
+                auto place = std::ranges::find(g.layout.segments, target, &Segment::code);
                 float along = (FromWindow(at).x - ContentLeft() - place->x) / (place->width * place->zoom);
                 bool itself = g.groups[target].path == g.dragged;
                 if (along < 0.25f || itself) gap = target;
@@ -3043,7 +2880,7 @@ private:
         return allowed & DROPEFFECT_LINK ? DROPEFFECT_LINK : allowed & DROPEFFECT_COPY;
     }
 
-    Dock* dock_;
+    Surface& surface_;
     ComPtr<IShellItemArray> items_;
     ComPtr<IDropTargetHelper> helper_;
 };
@@ -3064,21 +2901,13 @@ void SetMode(Mode mode) {
 }
 
 void SetSide(Side side) {
+    ShowWindow(g.bar.hwnd, SW_HIDE);  // Appears in its new place instead of morphing into it.
+    ShowWindow(g.tip.hwnd, SW_HIDE);
     g.side = side;
     WriteSetting(L"Side", static_cast<DWORD>(side));
-    EachDock([] {
-        ShowWindow(dock->bar.hwnd, SW_HIDE);  // Appears in its new place instead of morphing into it.
-        ShowWindow(dock->tip.hwnd, SW_HIDE);
-        dock->reserved = -1;
-        dock->zoom = dock->zoomTo = 0;
-        dock->revealed = dock->watching;  // Show where it went, even when it hides itself.
-    });
-    Refresh();
-}
-
-void SetAllScreens(bool all) {
-    g.allScreens = all;
-    WriteSetting(L"AllScreens", all);
+    g.reserved = -1;
+    g.zoom = g.zoomTo = 0;
+    g.revealed = g.watching;  // Show where it went, even when it hides itself.
     Refresh();
 }
 
@@ -3090,13 +2919,13 @@ void SetMagnify(bool magnify) {
 void SetBlur(bool blur) {
     g.blur = blur;
     WriteSetting(L"Blur", blur);
-    DrawBars();
+    DrawBar();
 }
 
 void SetClear(float clear) {
     g.clear = clear;
     WriteSetting(L"Clear", std::lround(clear * 100));
-    DrawBars();
+    DrawBar();
 }
 
 void SetShowTaskbar(bool show) {
@@ -3104,7 +2933,7 @@ void SetShowTaskbar(bool show) {
     WriteSetting(L"ShowTaskbar", show);
     if (show) RestoreTaskbar();
     else TakeOverTaskbar();
-    EachDock([] { dock->reserved = -1; });
+    g.reserved = -1;
     Refresh();
 }
 
@@ -3120,7 +2949,7 @@ void SetStartsWithWindows(bool start) {
 
 void SetColor(const fs::path& folder, int color) {
     if (int index = GroupIndex(folder); index >= 0) PaintGroup(g.groups[index], color);
-    DrawBars();
+    DrawBar();
 }
 
 // ---------------------------------------------------------------- settings
@@ -3214,7 +3043,7 @@ void DrawFolderPage(float y) {
     DrawButton({kPageEnd - 150, y - 38, kPageEnd, y - 10}, L"겹치지 않게 배정", false, [] {
         for (auto& group : g.groups) group.color = kNone;
         PaintNewGroups();
-        DrawBars();
+        DrawBar();
     });
     y += 28;
     if (folders.empty()) return s.Text(L"아직 폴더가 없습니다.", g.row.Get(), {kPageX, y, kPageEnd, y + kSettingH}, Ink(0.6f));
@@ -3286,18 +3115,14 @@ void DrawLookPage(float y) {
 }
 
 void DrawBehaviorPage(float y) {
-    DrawCard(y, 3);
+    DrawCard(y, 2);
     DrawSettingName(y, L"화면에서의 위치");
     constexpr const wchar_t* sides[]{L"왼쪽", L"아래", L"오른쪽"};
     constexpr Side order[]{Side::Left, Side::Bottom, Side::Right};
     DrawSegments(y, sides, static_cast<int>(std::ranges::find(order, g.side) - order), [order](int i) { SetSide(order[i]); });
-    y += kSettingH;
-    DrawSettingName(y, L"모든 모니터에 표시");
-    DrawSwitch(y, g.allScreens, [] { SetAllScreens(!g.allScreens); });
-    y += kSettingH;
-    DrawSettingName(y, L"작게 접기");
-    DrawSwitch(y, g.collapsed, [] { SetCollapsed(!g.collapsed); });
-    y += kSettingH + 16;
+    DrawSettingName(y + kSettingH, L"작게 접기");
+    DrawSwitch(y + kSettingH, g.collapsed, [] { SetCollapsed(!g.collapsed); });
+    y += 2 * kSettingH + 16;
     constexpr const wchar_t* modes[][2]{{L"항상 표시", L"다른 창이 Dock을 피해 자리 잡습니다."},
                                         {L"항상 위에 띄우기", L"다른 창 위에 겹쳐 보입니다."},
                                         {L"자동 숨기기", L"화면 끝에 마우스를 대면 나타납니다."}};
@@ -3323,17 +3148,20 @@ void DrawGeneralPage(float y) {
     DrawButton({kPageEnd - 104, y + 8, kPageEnd - 14, y + 38}, L"열기", false, [] { Open(g.root.wstring()); });
     DrawSettingName(y + kSettingH, L"TaskDeck 종료", L"원래 작업 표시줄로 돌아갑니다.");
     DrawButton({kPageEnd - 104, y + kSettingH + 8, kPageEnd - 14, y + kSettingH + 38}, L"종료", true,
-               [] { PostMessageW(dock->bar.hwnd, WM_CLOSE, 0, 0); });
+               [] { PostMessageW(g.bar.hwnd, WM_CLOSE, 0, 0); });
     g.settings.Text(L"TaskDeck " VERSION_TEXT, g.hint.Get(), {kPageX, kSettingsH - 34, kPageEnd, kSettingsH - 14}, Ink(0.5f));
 }
 
+// The settings stay where they are while the dock may go to another screen.
+float SettingsScaling() { return ScalingOf(MonitorFromWindow(g.settings.hwnd, MONITOR_DEFAULTTONEAREST)); }
+
 void DrawSettings() {
-    On on(g.settingsDock);
     auto& s = g.settings;
     g.zones.clear();
     RECT place;
     GetWindowRect(s.hwnd, &place);
-    s.Begin({std::lround(kSettingsW * dock->ui), std::lround(kSettingsH * dock->ui)}, dock->ui);
+    const float scaling = SettingsScaling();
+    s.Begin({std::lround(kSettingsW * scaling), std::lround(kSettingsH * scaling)}, scaling);
     s.rt->Clear(D2D1::ColorF(0, 0.0f));
     const D2D1_RECT_F panel{0.5f, 0.5f, kSettingsW - 0.5f, kSettingsH - 0.5f};
     s.Fill(panel, 14, D2D1::ColorF(g.light ? 0xFFFFFF : 0x1F1F22));
@@ -3378,10 +3206,9 @@ void OpenSettings(Page page) {
     ClosePopup();
     g.page = page;
     if (!IsWindowVisible(g.settings.hwnd)) {
-        g.settingsDock = dock;
-        const RECT& area = dock->monitor;
-        SetWindowPos(g.settings.hwnd, nullptr, (area.left + area.right - std::lround(kSettingsW * dock->ui)) / 2,
-                     (area.top + area.bottom - std::lround(kSettingsH * dock->ui)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        const RECT& area = g.monitor;
+        SetWindowPos(g.settings.hwnd, nullptr, (area.left + area.right - std::lround(kSettingsW * g.ui)) / 2,
+                     (area.top + area.bottom - std::lround(kSettingsH * g.ui)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     }
     DrawSettings();
     ShowWindow(g.settings.hwnd, SW_SHOWNORMAL);
@@ -3390,8 +3217,7 @@ void OpenSettings(Page page) {
 }
 
 LRESULT CALLBACK SettingsProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-    On on(g.settingsDock);
-    auto point = [&](POINT at) { return D2D1::Point2F(at.x / dock->ui, at.y / dock->ui); };
+    auto point = [scaling = SettingsScaling()](POINT at) { return D2D1::Point2F(at.x / scaling, at.y / scaling); };
     const POINT at{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
     // Dragging the size only stretches the icons; they are loaded again once it is let go.
     auto slide = [&](float x) {
@@ -3454,6 +3280,12 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
             DrawSettings();
         }
         return 0;
+    case WM_DPICHANGED: {
+        const auto& wanted = *reinterpret_cast<const RECT*>(lparam);
+        SetWindowPos(hwnd, nullptr, wanted.left, wanted.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (IsWindowVisible(hwnd)) DrawSettings();
+        return 0;
+    }
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);
         Refresh();
@@ -3483,7 +3315,7 @@ void OpenAppMenu(int index) {
         menu.Sub(L"\uE8B7", L"폴더에 넣기", folders);
     }
     AddClose(menu, app.windows);
-    const int end = Count(g.groups), choice = menu.Track(dock->bar), folder = choice == kPin ? end : choice - kFolders;
+    const int end = Count(g.groups), choice = menu.Track(g.bar), folder = choice == kPin ? end : choice - kFolders;
     ComPtr<IShellItemArray> items;
     if (choice >= kWindows) ShowAppWindow(app.windows[choice - kWindows]);
     else if (choice == kCloseApp) CloseWindows(app.windows);
@@ -3503,7 +3335,7 @@ void AppMenu(int index) {
     menu.Item(kFolder, L"\uE8F4", L"폴더로 묶기");
     menu.Danger(kRemove, L"\uE77A", L"Dock에서 제거");
     AddClose(menu, windows);
-    int choice = menu.Track(dock->bar);
+    int choice = menu.Track(g.bar);
     if (RunAppCommand(choice, path, windows)) return;
     if (choice == kRemove) Recycle(path);
     // The dock may have been reloaded while the menu was open.
@@ -3525,7 +3357,7 @@ void FolderMenu(int index) {
     menu.Danger(kDelete, L"\uE74D", L"폴더 삭제");
     menu.Line();
     menu.Item(kSettings, L"\uE713", L"폴더 설정");
-    const int choice = menu.Track(dock->bar);
+    const int choice = menu.Track(g.bar);
     if (choice >= kColors) return SetColor(path, kPalette[choice - kColors]);
     switch (choice) {
     case kRename: NameFolder(GroupIndex(path)); break;
@@ -3560,7 +3392,7 @@ void DockMenu() {
     menu.Item(kSettings, L"\uE713", L"설정");
     menu.Line();
     menu.Item(kExit, L"\uE7E8", L"TaskDeck 종료");
-    const int choice = menu.Track(dock->bar);
+    const int choice = menu.Track(g.bar);
     if (choice >= kModes) return SetMode(static_cast<Mode>(choice - kModes));
     if (choice >= kSides) return SetSide(static_cast<Side>(choice - kSides));
     switch (choice) {
@@ -3568,12 +3400,12 @@ void DockMenu() {
     case kFold: SetCollapsed(!g.collapsed); break;
     case kTaskManager: Open(L"taskmgr.exe"); break;
     case kSettings: OpenSettings(Page::Look); break;
-    case kExit: DestroyWindow(dock->bar.hwnd); break;
+    case kExit: DestroyWindow(g.bar.hwnd); break;
     }
 }
 
 void Click(int hit) {
-    if (hit == kGrip || (g.collapsed && !dock->peek)) {
+    if (hit == kGrip || (g.collapsed && !g.peek)) {
         SetCollapsed(!g.collapsed);
         return;
     }
@@ -3599,22 +3431,19 @@ void Click(int hit) {
     case kTray:
         // Win+B selects the hidden taskbar's "show hidden icons" button; Enter then opens it.
         Press({VK_LWIN, 'B'});
-        SetTimer(dock->bar.hwnd, kTimerTray, 250, nullptr);
+        SetTimer(g.bar.hwnd, kTimerTray, 250, nullptr);
         break;
     }
 }
 
 LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-    const auto own = reinterpret_cast<Dock*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (!own) return DefWindowProcW(hwnd, message, wparam, lparam);  // Still being made.
-    On on(own);
     // Mouse messages count from the window's corner, which is not the dock's where the end of the screen cuts it off.
     POINT cursor{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
     ClientToScreen(hwnd, &cursor);
-    const POINT at{cursor.x - dock->barRect.left, cursor.y - dock->barRect.top};
+    const POINT at{cursor.x - g.barRect.left, cursor.y - g.barRect.top};
     switch (message) {
     case WM_WINDOWPOSCHANGED:
-        dock->bar.behind.Follow(g.blur);
+        g.bar.behind.Follow(g.blur);
         break;
     case WM_ENDSESSION:
         // Without the dock at the next start, the taskbar has to be as it was.
@@ -3630,19 +3459,17 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         return 0;
     }
     case kMsgAppBar:
-        if (wparam == ABN_FULLSCREENAPP) g.fullscreen = lparam != 0;
-        else if (wparam == ABN_POSCHANGED) dock->reserved = -1;
+        if (wparam == ABN_FULLSCREENAPP) g.reported = lparam != 0;
+        else if (wparam == ABN_POSCHANGED) g.reserved = -1;
         else return 0;
         Refresh();
         return 0;
     case kMsgNameFolder:
         NameFolder(GroupIndex(std::exchange(g.nameNext, {})));
         return 0;
-    case kMsgSettings: {
-        On first(Main());
+    case kMsgSettings:
         OpenSettings(g.page);
         return 0;
-    }
     case WM_MEASUREITEM:
         MeasureMenuItem(*reinterpret_cast<MEASUREITEMSTRUCT*>(lparam));
         return TRUE;
@@ -3652,7 +3479,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
     case kMsgRefresh:
     case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
-        if (dock == Main()) Refresh();  // Every dock is told of the last two.
+        Refresh();
         return 0;
     case WM_TIMER:
         switch (wparam) {
@@ -3668,14 +3495,14 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
             break;
         case kTimerReload:
             // Keeps firing until a name being typed or a drag is finished.
-            if (g.commit || !g.dragged.empty() || GetCapture()) break;
+            if (g.commit || !g.dragged.empty() || GetCapture() == hwnd) break;
             KillTimer(hwnd, kTimerReload);
             Reload();
             break;
         }
         return 0;
     case WM_SETCURSOR: {
-        bool thickness = dock->hover == kTop, length = dock->hover == kGrip || dock->hover == kEdge;
+        bool thickness = g.hover == kTop, length = g.hover == kGrip || g.hover == kEdge;
         if (LOWORD(lparam) != HTCLIENT || (!thickness && !length)) break;
         SetCursor(LoadCursorW(nullptr, thickness != Vertical() ? IDC_SIZENS : IDC_SIZEWE));
         return TRUE;
@@ -3683,9 +3510,9 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
     case WM_MOUSEMOVE:
-        if (!dock->tracking) {
+        if (!g.tracking) {
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
-            dock->tracking = TrackMouseEvent(&track);
+            g.tracking = TrackMouseEvent(&track);
         }
         if (g.press != kNone && Dragging(g.pressAt, at)) {
             ZoomTo(0);
@@ -3712,36 +3539,36 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
             return 0;
         }
         if (g.reordering) {
-            auto first = std::ranges::find(dock->layout.segments, 0, &Segment::code);
+            auto first = std::ranges::find(g.layout.segments, 0, &Segment::code);
             float x = FromWindow(at).x - ContentLeft() - first->start;
             int to = std::clamp(static_cast<int>(x / kSlot), 0, Count(g.groups) - 1);
             if (to != g.press) {
                 auto from = g.groups.begin() + g.press, target = g.groups.begin() + to;
                 if (to > g.press) std::rotate(from, from + 1, target + 1);
                 else std::rotate(target, from, from + 1);
-                g.press = dock->hover = to;
+                g.press = g.hover = to;
                 DrawBar();
             }
             return 0;
         }
         {
             int hit = BarHit(at);
-            bool changed = std::exchange(dock->hover, hit) != hit;
-            dock->pointer = FromWindow(at).x - ContentLeft();
+            bool changed = std::exchange(g.hover, hit) != hit;
+            g.pointer = FromWindow(at).x - ContentLeft();
             ZoomTo(g.magnify && !g.collapsed && g.popupGroup < 0 && hit != kNone ? 1.0f : 0.0f);
-            if (changed || dock->zoom > 0) DrawBar();
+            if (changed || g.zoom > 0) DrawBar();
         }
         return 0;
     case WM_MOUSELEAVE:
-        dock->tracking = false;
-        dock->hover = kNone;
+        g.tracking = false;
+        g.hover = kNone;
         ZoomTo(0);
         DrawBar();
         return 0;
     case WM_LBUTTONDOWN:
         g.press = BarHit(at);
         g.pressAt = at;
-        g.pressedOpen = g.press >= 0 && g.press == OpenHere();
+        g.pressedOpen = g.press >= 0 && g.press == g.popupGroup;
         ClosePopup();
         SetCapture(hwnd);
         return 0;
@@ -3769,16 +3596,19 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         else if (g.groups[hit].single) AppMenu(hit);
         else FolderMenu(hit);
         return 0;
-    case WM_DESTROY:  // Any dock that is closed ends them all.
-        EachDock(Release);
+    case WM_DESTROY: {
+        APPBARDATA data{sizeof(data)};
+        data.hWnd = hwnd;
+        SHAppBarMessage(ABM_REMOVE, &data);
         PostQuitMessage(0);
         return 0;
+    }
     }
     return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
 void CALLBACK OnForeground(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
-    PostMessageW(Main()->bar.hwnd, kMsgRefresh, 0, 0);
+    PostMessageW(g.bar.hwnd, kMsgRefresh, 0, 0);
 }
 
 ComPtr<IDWriteTextFormat> MakeFormat(float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT alignment,
@@ -3814,35 +3644,16 @@ void InitBlur() {
         winrt::check_hresult(CreateDispatcherQueueController(
             {sizeof(DispatcherQueueOptions), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE},
             reinterpret_cast<system::IDispatcherQueueController**>(winrt::put_abi(g.queue))));
-        g.compositor = composition::Compositor();
-        g.behind = MakeBlurBrush(g.compositor);
+        composition::Compositor compositor;
+        auto brush = MakeBlurBrush(compositor);
+        for (Surface* surface : {&g.bar, &g.popup}) {
+            HWND hwnd = MakeWindow(kBlurClass, DefWindowProcW,
+                                   WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+                                       WS_EX_NOREDIRECTIONBITMAP);
+            surface->behind.Init(hwnd, surface->hwnd, compositor, brush);
+        }
     } catch (const winrt::hresult_error&) {
     }
-}
-
-constexpr DWORD kOnTop = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED;
-
-void AddBlur(Surface& surface) {
-    if (!g.behind) return;
-    try {
-        HWND hwnd = MakeWindow(kBlurClass, DefWindowProcW,
-                               kOnTop | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP);
-        surface.behind.Init(hwnd, surface.hwnd, g.compositor, g.behind);
-    } catch (const winrt::hresult_error&) {
-    }
-}
-
-Dock* MakeDock() {
-    Dock* added = g.docks.emplace_back(std::make_unique<Dock>()).get();
-    if (added == Main()) added->bar.Init();
-    else added->bar.InitLike(Main()->bar);
-    added->tip.Init();
-    added->bar.hwnd = MakeWindow(kBarClass, BarProc, kOnTop | WS_EX_NOACTIVATE);
-    added->tip.hwnd = MakeWindow(kTipClass, DefWindowProcW, kOnTop | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
-    SetWindowLongPtrW(added->bar.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(added));
-    AddBlur(added->bar);
-    RegisterDragDrop(added->bar.hwnd, new DropTarget(added));
-    return added;
 }
 
 // ---------------------------------------------------------------- installation
@@ -3861,7 +3672,7 @@ bool StopRunning() {
         if (mutex) CloseHandle(mutex);
         return mutex != nullptr;
     };
-    if (HWND window = FindWindowW(kBarClass, nullptr)) PostMessageW(window, WM_CLOSE, 0, 0);
+    if (HWND dock = FindWindowW(kBarClass, nullptr)) PostMessageW(dock, WM_CLOSE, 0, 0);
     for (int tries = 0; tries < 100; tries++, Sleep(100))
         if (!running(kMutex) && !running(kGuardMutex)) return true;
     Tell(L"실행 중인 TaskDeck을 끝내지 못했습니다. 직접 종료한 다음 다시 시도해 주세요.", MB_ICONWARNING);
@@ -3938,10 +3749,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         // Started again, as an app would be: show the settings of the one that is running.
         DWORD process = 0;
-        HWND window = FindWindowW(kBarClass, nullptr);
-        GetWindowThreadProcessId(window, &process);
+        HWND dock = FindWindowW(kBarClass, nullptr);
+        GetWindowThreadProcessId(dock, &process);
         AllowSetForegroundWindow(process);
-        PostMessageW(window, kMsgSettings, 0, 0);
+        PostMessageW(dock, kMsgSettings, 0, 0);
         return 0;
     }
 
@@ -3971,35 +3782,38 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     g.collapsed = ReadSetting(L"Collapsed") != 0;
     g.size = std::clamp(ReadSetting(L"Size", 100) / 100.0f, kMinSize, kMaxSize);
     g.showTaskbar = ReadSetting(L"ShowTaskbar") != 0;
-    g.allScreens = ReadSetting(L"AllScreens", ReadSetting(L"MMTaskbarEnabled", 1, kExplorerKey)) != 0;
     g.magnify = ReadSetting(L"Magnify", 1) != 0;
     g.blur = ReadSetting(L"Blur", ReadSetting(L"EnableTransparency", 1, kThemeKey)) != 0;
     g.clear = std::min(ReadSetting(L"Clear", std::lround(kClear * 100)) / 100.0f, 1.0f);
     g.mode = static_cast<Mode>(std::min<DWORD>(ReadSetting(L"Mode"), 2));
     g.side = static_cast<Side>(std::min<DWORD>(ReadSetting(L"Side"), 2));
 
-    InitBlur();
-    dock = g.popupDock = g.settingsDock = MakeDock();
+    g.bar.Init();
     g.popup.Init();
+    g.tip.Init();
     g.menu.Init();
     g.settings.Init();
-    g.popup.hwnd = MakeWindow(kPopupClass, PopupProc, kOnTop);
-    g.editor = MakeWindow(kEditorClass, EditorProc, WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
+    constexpr DWORD over = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    g.bar.hwnd = MakeWindow(kBarClass, BarProc, over | WS_EX_LAYERED | WS_EX_NOACTIVATE);
+    g.popup.hwnd = MakeWindow(kPopupClass, PopupProc, over | WS_EX_LAYERED);
+    g.tip.hwnd = MakeWindow(kTipClass, DefWindowProcW, over | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+    g.editor = MakeWindow(kEditorClass, EditorProc, over);
     g.settings.hwnd = MakeWindow(kSettingsClass, SettingsProc, WS_EX_LAYERED | WS_EX_APPWINDOW);
     g.edit = CreateWindowExW(0, L"EDIT", nullptr, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, g.editor, nullptr,
                              instance, nullptr);
     SetWindowSubclass(g.edit, EditKeys, 0, 0);
-    AddBlur(g.popup);
-    RegisterDragDrop(g.popup.hwnd, new DropTarget(nullptr));
-    LoadGroups();
+    InitBlur();
+    DropTarget barDrop(g.bar), popupDrop(g.popup);
+    RegisterDragDrop(g.bar.hwnd, &barDrop);
+    RegisterDragDrop(g.popup.hwnd, &popupDrop);
     StartGuard();
-    PostMessageW(dock->bar.hwnd, kMsgRefresh, 0, 0);  // Without waiting for the first reading, which can take long.
-    SetTimer(dock->bar.hwnd, kTimerIme, 300, nullptr);
+    Refresh();  // Without waiting for the first reading, which can take long.
+    SetTimer(g.bar.hwnd, kTimerIme, 300, nullptr);
 
     HWINEVENTHOOK hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForeground, 0, 0,
                                          WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    std::thread sampler(SampleLoop, dock->bar.hwnd, stop);
+    std::thread sampler(SampleLoop, g.bar.hwnd, stop);
     HANDLE changes = FindFirstChangeNotificationW(
         g.root.c_str(), TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
 
@@ -4007,7 +3821,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
         DWORD count = changes != INVALID_HANDLE_VALUE ? 1 : 0;
         DWORD signal = MsgWaitForMultipleObjectsEx(count, &changes, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (count && signal == WAIT_OBJECT_0) {
-            SetTimer(dock->bar.hwnd, kTimerReload, 300, nullptr);
+            SetTimer(g.bar.hwnd, kTimerReload, 300, nullptr);
             FindNextChangeNotification(changes);
         }
         MSG message;
