@@ -50,7 +50,6 @@
 #include <mutex>
 #include <numbers>
 #include <optional>
-#include <ranges>
 #include <span>
 #include <string>
 #include <thread>
@@ -114,6 +113,7 @@ constexpr float kCellW = 100, kCellH = 104, kPopupPad = 20, kTitleH = 40, kIcon 
 constexpr float kPickerW = 360, kSearchH = 42, kRowH = 42, kRowIcon = 28;
 constexpr int kPickerRows = 9;
 constexpr float kPictureW = 160, kPictureH = 100, kPreviewPad = 6, kPreviewTitleH = 26, kPreviewRowW = 240, kPreviewRowH = 32;
+constexpr float kPreviewW = kPictureW + 2 * kPreviewPad, kPreviewH = kPreviewTitleH + kPictureH + kPreviewPad;
 constexpr float kMenuItemH = 32, kMenuLineH = 11, kSwatchSize = 36;
 constexpr float kSettingsW = 760, kSettingsH = 500, kSidebarW = 200, kPageX = kSidebarW + 24, kPageEnd = kSettingsW - 24;
 constexpr float kSettingH = 46;
@@ -449,10 +449,12 @@ struct Preview {
     int place = kNone;
     std::vector<HWND> windows;
     bool pictures = true;  // Just titles when there are too many.
+    int rows = 1;          // In a column.
     std::vector<HTHUMBNAIL> live;
     int hover = kNone;
-    bool cross = false;  // The pointer is on the cross that closes a window.
-    int away = 0;        // For how many ticks the pointer has been elsewhere.
+    bool cross = false;    // The pointer is on the cross that closes a window.
+    bool pressed = false;  // And has not moved to anything else since.
+    int away = 0;          // For how many ticks the pointer has been elsewhere.
 };
 
 // An icon on its way under the pointer, held at the point where it was picked up.
@@ -1442,11 +1444,12 @@ bool Covered() {
 // Web apps run in the browser's own process; only their IDs tell them apart from it.
 bool IsWebApp(const std::wstring& id) { return id.find(L"_crx_") != std::wstring::npos; }
 
-template <class Items>
-Item* Match(const AppWindow& window, Items&& items) {
-    auto find = [&](auto matches) -> Item* {
-        for (Item& item : items)
-            if (matches(item)) return &item;
+// The shortcut on the dock or in a folder that starts the app of this window.
+Item* FindItem(const AppWindow& window) {
+    auto find = [](auto matches) -> Item* {
+        for (auto& group : g.groups)
+            for (auto& item : group.items)
+                if (matches(item)) return &item;
         return nullptr;
     };
     if (!window.id.empty())
@@ -1458,11 +1461,6 @@ Item* Match(const AppWindow& window, Items&& items) {
     });
 }
 
-// The shortcut on the dock or in a folder that starts the app of this window.
-Item* FindItem(const AppWindow& window) {
-    return Match(window, g.groups | std::views::transform(&Group::items) | std::views::join);
-}
-
 const std::wstring& IdOf(const AppWindow& window, const Item* item) {
     return item && !item->id.empty() ? item->id : window.id;
 }
@@ -1470,7 +1468,10 @@ const std::wstring& IdOf(const AppWindow& window, const Item* item) {
 // What came before or while an app was in use needs no badge.
 void NoteFront() {
     const auto window = Identify(GetForegroundWindow());
-    if (const auto& id = IdOf(window, FindItem(window)); !id.empty()) g.seen[id] = winrt::clock::now();
+    const auto now = winrt::clock::now();
+    if (const auto& id = IdOf(window, FindItem(window)); !id.empty()) g.seen[id] = now;
+    for (auto& app : g.openApps)
+        if (app.pinned && std::ranges::count(app.windows, window.hwnd)) g.seen[app.id] = now;
 }
 
 // How many notifications wait for the app with this ID. Browsers add the profile to the ID of a window.
@@ -1510,24 +1511,38 @@ OpenApp Describe(const std::wstring& key, const AppWindow& window, const Item* i
 }
 
 void UpdateWindows() {
-    if (g.reordering) return;  // The place in hand is known by its number.
+    if (g.press <= kOpen) return;  // The app in hand is known by its number.
+    for (auto& group : g.groups)
+        for (auto& item : group.items) item.windows.clear();
+    // A pin stands for the same windows as the shortcut it is a copy of. Without one it has to be the very program, as
+    // others may share its name.
+    std::vector<const Item*> originals;
+    for (auto& pin : g.pins) originals.push_back(FindItem({nullptr, pin.exe, pin.id}));
+    auto findPin = [&](const AppWindow& window, const Item* item) -> const Item* {
+        for (int i = 0; i < Count(g.pins); i++) {
+            const auto& pin = g.pins[i];
+            const bool byId = !pin.id.empty() && !window.id.empty();
+            const auto &wanted = byId ? pin.id : pin.exe, &found = byId ? window.id : window.exe;
+            if (item ? originals[i] == item : !wanted.empty() && !_wcsicmp(wanted.c_str(), found.c_str())) return &pin;
+        }
+        return nullptr;
+    };
     struct Seen {
         AppWindow window;
-        Item *pin, *item;
+        const Item *pin, *item;
         std::wstring key;
     };
     std::vector<Seen> seen;
-    for (auto& group : g.groups)
-        for (auto& item : group.items) item.windows.clear();
     const HWND front = GetForegroundWindow();
     if (IsIconic(g.front)) g.front = nullptr;
     for (auto& window : AppWindows()) {
-        Item *pin = Match(window, g.pins), *item = FindItem(window);
+        Item* item = FindItem(window);
         if (item) item->windows.push_back(window.hwnd);
         if (item && item->id.empty()) item->id = window.id;
         if (window.hwnd == front) g.front = front;
-        const std::wstring key = pin ? pin->path : item ? item->path : fs::path(window.id.empty() ? window.exe : window.id);
-        if (!key.empty()) seen.push_back({std::move(window), pin, item, key});
+        const Item* pin = findPin(window, item);
+        std::wstring key = pin ? pin->path.native() : item ? item->path.native() : window.id.empty() ? window.exe : window.id;
+        if (!key.empty()) seen.push_back({std::move(window), pin, item, std::move(key)});
     }
 
     auto find = [](const std::wstring& key) { return std::ranges::find(g.openApps, key, &OpenApp::key); };
@@ -1549,12 +1564,12 @@ void UpdateWindows() {
         app.pinned = false;
     }
     auto next = g.openApps.begin();
-    for (auto& pin : g.pins) {
-        const AppWindow none{nullptr, pin.exe, pin.id};
-        auto app = find(pin.path);
-        if (app == g.openApps.end()) app = g.openApps.insert(next, Describe(pin.path, none, &pin));
+    for (int i = 0; i < Count(g.pins); i++) {
+        const auto& pin = g.pins[i];
+        auto app = find(pin.path.native());
+        if (app == g.openApps.end()) app = g.openApps.insert(next, Describe(pin.path.native(), {}, &pin));
         app->pinned = true;
-        app->kept = FindItem(none) != nullptr;
+        app->kept = originals[i] != nullptr;
         app->icon = pin.rest;
         app->zoomed = pin.zoomed;
         next = app + 1;
@@ -2631,6 +2646,13 @@ std::vector<HWND> WindowsAt(int code) {
     return windows;
 }
 
+int WindowCount(int code) {
+    if (code <= kOpen) return Count(g.openApps[kOpen - code].windows);
+    int count = 0;
+    for (auto& item : g.groups[code].items) count += Count(item.windows);
+    return count;
+}
+
 std::wstring TipText(int code) {
     if (!Exists(code)) return {};
     if (code >= 0) {
@@ -2640,7 +2662,8 @@ std::wstring TipText(int code) {
     }
     if (code <= kOpen) {
         const auto& app = g.openApps[kOpen - code];
-        const auto title = app.windows.size() == 1 ? TextOf(app.windows[0]) : app.name;
+        if (app.windows.size() != 1) return app.name;
+        const auto title = TextOf(app.windows[0]);
         return title == app.name ? title : app.name + L"\n" + title;
     }
     switch (code) {
@@ -2678,10 +2701,10 @@ POINT Beside(const Segment& place, float depth, float distance, SIZE size) {
 // What is under the pointer, floating beside it.
 void UpdateTip() {
     const int code = g.drop != kNone ? g.drop : g.hover;
-    auto name = TipText(code);
+    const bool busy = g.popupGroup >= 0 || g.preview.place != kNone || g.menuOpen || g.reordering;
+    const auto name = busy ? L"" : TipText(code);
     auto place = std::ranges::find(g.layout.segments, code, &Segment::code);
-    if (name.empty() || g.popupGroup >= 0 || g.preview.place != kNone || g.menuOpen || g.reordering ||
-        place == g.layout.segments.end()) {
+    if (name.empty() || place == g.layout.segments.end()) {
         ShowWindow(g.tip.hwnd, SW_HIDE);
         return;
     }
@@ -2698,10 +2721,9 @@ void UpdateTip() {
 }
 
 D2D1_RECT_F PreviewCell(int index) {
-    const bool pictures = g.preview.pictures, down = Vertical() || !pictures;
-    const float w = pictures ? kPictureW + 2 * kPreviewPad : kPreviewRowW;
-    const float h = pictures ? kPreviewTitleH + kPictureH + kPreviewPad : kPreviewRowH;
-    const float x = kPreviewPad + (down ? 0 : index * w), y = kPreviewPad + (down ? index * h : 0);
+    const auto& preview = g.preview;
+    const float w = preview.pictures ? kPreviewW : kPreviewRowW, h = preview.pictures ? kPreviewH : kPreviewRowH;
+    const float x = kPreviewPad + index / preview.rows * w, y = kPreviewPad + index % preview.rows * h;
     return {x, y, x + w, y + h};
 }
 
@@ -2780,12 +2802,13 @@ void ShowPreview() {
     if (place == g.layout.segments.end()) return ClosePreview();
     EndPictures();
     const RECT& screen = g.monitor;
-    const long room = Vertical() ? screen.bottom - screen.top : screen.right - screen.left;
-    preview.pictures = true;
-    auto last = PreviewCell(Count(preview.windows) - 1);
-    preview.pictures = ((Vertical() ? last.bottom : last.right) + kPreviewPad) * g.ui <= room;
-    last = PreviewCell(Count(preview.windows) - 1);
-    const SIZE size{std::lround((last.right + kPreviewPad) * g.ui), std::lround((last.bottom + kPreviewPad) * g.ui)};
+    const float wide = (screen.right - screen.left) / g.ui - 2 * kPreviewPad;
+    const float high = ((Vertical() ? screen.bottom : g.barRect.top) - screen.top) / g.ui - 2 * kPreviewPad;
+    const int count = Count(preview.windows);
+    preview.pictures = count * (Vertical() ? kPreviewH : kPreviewW) <= (Vertical() ? high : wide);
+    preview.rows = !preview.pictures ? std::min(count, static_cast<int>(high / kPreviewRowH)) : Vertical() ? count : 1;
+    const float right = PreviewCell(count - 1).right, bottom = PreviewCell(preview.rows - 1).bottom;
+    const SIZE size{std::lround((right + kPreviewPad) * g.ui), std::lround((bottom + kPreviewPad) * g.ui)};
     // Clear of icons that are swollen.
     const POINT corner = Beside(*place, g.magnify ? 6 : kZoomRise, 8, size);
     preview.area = {corner.x, corner.y, corner.x + size.cx, corner.y + size.cy};
@@ -2797,7 +2820,7 @@ void ShowPreview() {
 // Whether a place on the dock is an app with several windows, and nothing is going on that they would be in the way of.
 bool HasChoice(int code) {
     if (g.popupGroup >= 0 || g.menuOpen || g.press != kNone || !Exists(code)) return false;
-    return (code <= kOpen || (code >= 0 && g.groups[code].single)) && WindowsAt(code).size() > 1;
+    return (code <= kOpen || (code >= 0 && g.groups[code].single)) && WindowCount(code) > 1;
 }
 
 void OpenPreview(int code) {
@@ -2830,19 +2853,22 @@ void WatchPreview() {
         if (HasChoice(g.hover)) OpenPreview(g.hover);
         return;
     }
-    const auto closed = std::erase_if(preview.windows, [](HWND hwnd) { return !IsWindowVisible(hwnd); });
-    const auto now = Exists(preview.place) ? WindowsAt(preview.place) : std::vector<HWND>{};
-    if (std::ranges::find_first_of(preview.windows, now) == preview.windows.end()) return ClosePreview();
+    auto now = Exists(preview.place) ? WindowsAt(preview.place) : std::vector<HWND>{};
+    std::erase_if(now, [](HWND hwnd) { return !IsWindowVisible(hwnd); });
+    if (std::ranges::find_first_of(now, preview.windows) == now.end()) return ClosePreview();
     POINT cursor;
     GetCursorPos(&cursor);
     // On the way from the app to its windows the pointer is over neither.
-    RECT around = preview.area;
-    const int gap = std::lround(kZoomRise * g.scale + 8 * g.ui);
-    InflateRect(&around, gap, gap);
-    const bool on = g.hover == preview.place || (g.hover == kNone && PtInRect(&around, cursor));
+    RECT reach = preview.area;
+    const long rise = std::lround(kZoomRise * g.scale);
+    if (g.side == Side::Bottom) reach.bottom = g.barRect.top + rise;
+    else if (g.side == Side::Left) reach.left = g.barRect.right - rise;
+    else reach.right = g.barRect.left + rise;
+    const bool on = g.hover == preview.place || (g.hover == kNone && PtInRect(&reach, cursor));
     preview.away = on ? 0 : preview.away + 1;
     if (preview.away == 3) return ClosePreview();
-    if (closed == 0) return;
+    if (std::ranges::is_permutation(now, preview.windows)) return;
+    preview.windows = std::move(now);
     preview.hover = kNone;
     ShowPreview();
 }
@@ -2866,14 +2892,18 @@ LRESULT CALLBACK PreviewProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         if (hover == preview.hover && cross == preview.cross) return 0;
         preview.hover = hover;
         preview.cross = cross;
+        preview.pressed = false;
         DrawPreview();
         return 0;
     }
     case WM_MOUSELEAVE:
         if (std::exchange(preview.hover, kNone) != kNone) DrawPreview();
         return 0;
+    case WM_LBUTTONDOWN:
+        preview.pressed = true;
+        return 0;
     case WM_LBUTTONUP: {
-        if (preview.hover == kNone) return 0;
+        if (!std::exchange(preview.pressed, false) || preview.hover == kNone) return 0;
         const HWND chosen = preview.windows[preview.hover];
         if (preview.cross) {
             CloseWindows({chosen});
@@ -2956,7 +2986,7 @@ void DrawBar() {
         const bool here = (g.reordering || held == kNone || segment.code != held) && lack(segment) == 0;
         if ((segment.code >= 0 || segment.code <= kOpen) && Exists(segment.code) && here) {
             // One dot for a place that is open; among the open apps, one for every window up to three.
-            const int dots = std::min(Count(WindowsAt(segment.code)), segment.code <= kOpen ? 3 : 1);
+            const int dots = std::min(WindowCount(segment.code), segment.code <= kOpen ? 3 : 1);
             for (int i = 0; i < dots; i++)
                 DrawRunning(s, ToWindow(left + segment.Center() + (i - (dots - 1) / 2.0f) * 7, top + kIconBottom + 6));
         }
@@ -4018,18 +4048,15 @@ void SavePins() {
     std::vector<std::wstring> names;
     for (auto& app : g.openApps)
         if (app.pinned) names.push_back(fs::path(app.key).filename());
-    if (!names.empty()) WriteOrder(g.root / kPinned, names);
+    if (names != FileNames(g.pins)) WriteOrder(g.root / kPinned, names);
 }
 
 void TogglePin(const OpenApp& app) {
+    if (app.pinned) return Recycle(app.key);
     const fs::path directory = g.root / kPinned;
-    if (app.pinned) {
-        if (!Check(Result(DeleteFileW(app.key.c_str())), L"고정을 해제하지 못했습니다.")) return;
-    } else {
-        CreateDirectoryW(directory.c_str(), nullptr);
-        SetFileAttributesW(directory.c_str(), FILE_ATTRIBUTE_HIDDEN);
-        if (!app.source || AddShortcut(app.source.Get(), directory).empty()) return;
-    }
+    CreateDirectoryW(directory.c_str(), nullptr);
+    SetFileAttributesW(directory.c_str(), FILE_ATTRIBUTE_HIDDEN);
+    if (!app.source || AddShortcut(app.source.Get(), directory).empty()) return;
     Reload();
     SavePins();
 }
@@ -4183,7 +4210,8 @@ void Click(int hit) {
 bool OffTray(POINT at) {
     const auto [along, depth] = FromWindow(at);
     const float x = along - ContentLeft();
-    return depth < 0 || x < g.trayStart - kSlot / 2 || x > g.trayEnd + kSlot / 2;
+    const bool below = !PtInRect(&g.monitor, {g.barRect.left + at.x, g.barRect.top + at.y});
+    return depth < 0 || below || x < g.trayStart - kSlot / 2 || x > g.trayEnd + kSlot / 2;
 }
 
 LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -4287,7 +4315,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
                 Hold(g.bar, place->zoom > 1.02f ? zoomed : rest, IconArea(*place), g.scale, at);
             };
             if ((press >= 0 || press <= kOpen) && (!Exists(press) || place == g.layout.segments.end())) {
-                ReleaseCapture();  // The app ended while it was held.
+                ReleaseCapture();  // It has gone while it was held.
                 return 0;
             } else if (press <= kOpen && g.reordering && OffTray(at)) {
                 const auto& app = g.openApps[kOpen - press];
