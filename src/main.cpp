@@ -1465,9 +1465,15 @@ const std::wstring& IdOf(const AppWindow& window, const Item* item) {
     return item && !item->id.empty() ? item->id : window.id;
 }
 
+// The window in use. Some apps stay in front when they are minimised.
+HWND FrontWindow() {
+    const HWND front = GetForegroundWindow();
+    return IsIconic(front) ? nullptr : front;
+}
+
 // What came before or while an app was in use needs no badge.
 void NoteFront() {
-    const auto window = Identify(GetForegroundWindow());
+    const auto window = Identify(FrontWindow());
     const auto now = winrt::clock::now();
     if (const auto& id = IdOf(window, FindItem(window)); !id.empty()) g.seen[id] = now;
     for (auto& app : g.openApps)
@@ -1533,7 +1539,7 @@ void UpdateWindows() {
         std::wstring key;
     };
     std::vector<Seen> seen;
-    const HWND front = GetForegroundWindow();
+    const HWND front = FrontWindow();
     if (IsIconic(g.front)) g.front = nullptr;
     for (auto& window : AppWindows()) {
         Item* item = FindItem(window);
@@ -1598,7 +1604,7 @@ void ShowAppWindow(HWND hwnd) {
 // Brings an app forward; again to go through its windows, or to minimise its only one.
 void Activate(const std::vector<HWND>& windows) {
     if (windows.empty()) return;
-    HWND front = GetForegroundWindow();
+    HWND front = FrontWindow();
     bool active = std::ranges::find(windows, front) != windows.end();
     HWND next = active ? windows.back() : windows.front();
     if (next == front) {
