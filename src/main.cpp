@@ -22,6 +22,7 @@
 #include <wincodec.h>
 #include <windows.graphics.effects.interop.h>
 #include <windows.ui.composition.interop.h>
+#include <winhttp.h>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -45,6 +46,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <numbers>
 #include <optional>
@@ -72,9 +74,10 @@ constexpr UINT kMsgAppBar = WM_APP + 3;
 constexpr UINT kMsgNameFolder = WM_APP + 4;
 constexpr UINT kMsgSettings = WM_APP + 5;
 constexpr UINT kMsgTick = WM_APP + 6;
+constexpr UINT kMsgLatest = WM_APP + 7;
 constexpr UINT_PTR kTimerReload = 1, kTimerAnimate = 2, kTimerShrink = 3, kTimerIme = 4, kTimerTray = 5, kTimerZoom = 6;
-constexpr UINT_PTR kTimerEdge = 7, kTimerSlide = 8, kTimerSpring = 9, kTimerRoom = 10;
-constexpr UINT kEdgeInterval = 100, kSpringDelay = 600;
+constexpr UINT_PTR kTimerEdge = 7, kTimerSlide = 8, kTimerSpring = 9, kTimerRoom = 10, kTimerUpdate = 11;
+constexpr UINT kEdgeInterval = 100, kSpringDelay = 600, kMinute = 60'000, kHour = 60 * kMinute;
 const UINT kMsgDragImage = RegisterWindowMessageW(DI_GETDRAGIMAGE);
 constexpr wchar_t kBarClass[] = L"TaskDeckBar";
 constexpr wchar_t kPopupClass[] = L"TaskDeckPopup";
@@ -89,7 +92,7 @@ constexpr wchar_t kSettingsKey[] = L"Software\\" TASKDECK;
 constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" TASKDECK;
 constexpr wchar_t kThemeKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 constexpr wchar_t kMutex[] = L"Local\\" TASKDECK, kGuardMutex[] = L"Local\\" TASKDECK L".Guard";
-constexpr wchar_t kReleases[] = L"https://github.com/sj00c/window-task-bar/releases/latest";
+constexpr wchar_t kSite[] = L"github.com", kLatestRelease[] = L"/sj00c/window-task-bar/releases/latest";
 constexpr wchar_t kProgram[] = TASKDECK L".exe", kBlurClass[] = L"TaskDeckBlur";
 constexpr wchar_t kExplorerKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
 
@@ -129,6 +132,10 @@ constexpr std::array<int, 12> kPalette{0x0A84FF, 0xFF9500, 0x30B94E, 0xAF52DE, 0
                                        0xF2C200, 0xFF5C93, 0xA2845E, 0x5E5CE6, 0x8BC34A, 0x8E8E93};
 
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+
+// As one number, so that a later version is a larger one.
+constexpr UINT64 Version(UINT64 major, UINT64 minor, UINT64 patch, UINT64 = 0) { return major << 32 | minor << 16 | patch; }
+constexpr UINT64 kVersion = Version(VERSION_NUMBERS);
 
 struct Alert {
     std::wstring app;  // Application ID.
@@ -517,6 +524,9 @@ struct App {
     bool editing = false;
     std::function<void(std::wstring)> commit;  // Empty while the editor is the search box.
 
+    bool updates = true;  // Whether to look for them.
+    UINT64 latest = 0;    // The version last released, once known.
+
     std::atomic<bool> badges = true;
     std::map<std::wstring, winrt::Windows::Foundation::DateTime> seen;  // When apps were last in use, by ID.
 
@@ -784,6 +794,37 @@ void ReadAlerts(Sample& out) {
             if (const auto app = each.AppInfo()) out.alerts.push_back({app.AppUserModelId().c_str(), each.CreationTime()});
     } catch (const winrt::hresult_error&) {
     }
+}
+
+// The address of the latest release leads to one that ends with its version. Zero when that cannot be found out.
+UINT64 LatestVersion() {
+    using Handle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+    const Handle session(WinHttpOpen(L"TaskDeck", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0), WinHttpCloseHandle);
+    const Handle site(WinHttpConnect(session.get(), kSite, INTERNET_DEFAULT_HTTPS_PORT, 0), WinHttpCloseHandle);
+    const Handle request(WinHttpOpenRequest(site.get(), L"HEAD", kLatestRelease, nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE),
+                         WinHttpCloseHandle);
+    DWORD without = WINHTTP_DISABLE_COOKIES;
+    wchar_t url[256]{};
+    DWORD size = sizeof(url);
+    if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &without, sizeof(without)) ||
+        !WinHttpSendRequest(request.get(), nullptr, 0, nullptr, 0, 0, 0) || !WinHttpReceiveResponse(request.get(), nullptr) ||
+        !WinHttpQueryOption(request.get(), WINHTTP_OPTION_URL, url, &size))
+        return 0;
+    const wchar_t* tag = wcsrchr(url, L'/');
+    unsigned short major = 0, minor = 0, patch = 0;
+    return tag && swscanf_s(tag, L"/v%hu.%hu.%hu", &major, &minor, &patch) == 3 ? Version(major, minor, patch) : 0;
+}
+
+// Answers with kMsgLatest.
+void LookForUpdate() {
+    KillTimer(g.bar.hwnd, kTimerUpdate);
+    std::thread([bar = g.bar.hwnd] { PostMessageW(bar, kMsgLatest, LatestVersion(), 0); }).detach();
+}
+
+bool Outdated() { return g.latest > kVersion; }
+
+std::wstring LatestName() {
+    return std::format(L"{}.{}.{}", g.latest >> 32, g.latest >> 16 & 0xFFFF, g.latest & 0xFFFF);
 }
 
 void SampleLoop(HWND bar, HANDLE stop) {
@@ -1301,6 +1342,8 @@ void Open(std::wstring target, const wchar_t* verb = nullptr) {
         CoUninitialize();
     }).detach();
 }
+
+void OpenLatestRelease() { Open(std::format(L"https://{}{}", kSite, kLatestRelease)); }
 
 // ---------------------------------------------------------------- running apps
 
@@ -3304,6 +3347,14 @@ void SetBadges(bool badges) {
     DrawBar();
 }
 
+void SetUpdates(bool updates) {
+    g.updates = updates;
+    WriteSetting(L"Updates", updates);
+    if (updates) return LookForUpdate();
+    KillTimer(g.bar.hwnd, kTimerUpdate);
+    g.latest = 0;
+}
+
 void SetShowTaskbar(bool show) {
     g.showTaskbar = show;
     WriteSetting(L"ShowTaskbar", show);
@@ -3521,18 +3572,24 @@ void DrawBehaviorPage(float y) {
 
 void DrawGeneralPage(float y) {
     const bool starts = StartsWithWindows();
-    DrawCard(y, 2);
+    DrawCard(y, 3);
     DrawSettingName(y, L"Windows 시작 시 실행");
     DrawSwitch(y, starts, [starts] { SetStartsWithWindows(!starts); });
-    DrawSettingName(y + kSettingH, L"Windows 작업 표시줄도 보이기");
-    DrawSwitch(y + kSettingH, g.showTaskbar, [] { SetShowTaskbar(!g.showTaskbar); });
-    y += 2 * kSettingH + 16;
+    y += kSettingH;
+    DrawSettingName(y, L"Windows 작업 표시줄도 보이기");
+    DrawSwitch(y, g.showTaskbar, [] { SetShowTaskbar(!g.showTaskbar); });
+    y += kSettingH;
+    DrawSettingName(y, L"새 버전 자동 확인", L"하루에 한 번 GitHub에서 버전 번호만 읽습니다.");
+    DrawSwitch(y, g.updates, [] { SetUpdates(!g.updates); });
+    y += kSettingH + 16;
     DrawCard(y, 3);
     DrawSettingName(y, L"폴더가 저장된 곳", L"바로가기를 직접 정리할 수 있습니다.");
     DrawButton({kPageEnd - 104, y + 8, kPageEnd - 14, y + 38}, L"열기", false, [] { Open(g.root.wstring()); });
     y += kSettingH;
-    DrawSettingName(y, L"TaskDeck " VERSION_TEXT, L"브라우저에서 최신 버전을 보여 줍니다.");
-    DrawButton({kPageEnd - 134, y + 8, kPageEnd - 14, y + 38}, L"새 버전 확인", false, [] { Open(kReleases); });
+    DrawSettingName(y, L"TaskDeck " VERSION_TEXT, Outdated() ? std::format(L"{} 버전이 나왔습니다.", LatestName())
+                                                             : L"브라우저에서 최신 버전을 보여 줍니다.");
+    DrawButton({kPageEnd - 134, y + 8, kPageEnd - 14, y + 38}, Outdated() ? L"새 버전 받기" : L"새 버전 확인", false,
+               OpenLatestRelease);
     y += kSettingH;
     DrawSettingName(y, L"TaskDeck 종료", L"원래 작업 표시줄로 돌아갑니다.");
     DrawButton({kPageEnd - 104, y + 8, kPageEnd - 14, y + 38}, L"종료", true,
@@ -3761,7 +3818,7 @@ void FolderMenu(int index) {
 }
 
 void DockMenu() {
-    enum { kNew = 1, kFold, kTaskManager, kSettings, kExit, kSides = 100, kModes = 200 };
+    enum { kUpdate = 1, kNew, kFold, kTaskManager, kSettings, kExit, kSides = 100, kModes = 200 };
     Menu menu, sides, modes;
     sides.Choice(kSides + 1, L"왼쪽", g.side == Side::Left);
     sides.Choice(kSides + 0, L"아래", g.side == Side::Bottom);
@@ -3769,6 +3826,10 @@ void DockMenu() {
     modes.Choice(kModes + 0, L"항상 표시", g.mode == Mode::Pinned);
     modes.Choice(kModes + 1, L"항상 위에 띄우기", g.mode == Mode::Floating);
     modes.Choice(kModes + 2, L"자동 숨기기", g.mode == Mode::Hidden);
+    if (Outdated()) {
+        menu.Item(kUpdate, L"\uE896", std::format(L"새 버전 {} 받기", LatestName()));
+        menu.Line();
+    }
     menu.Item(kNew, L"\uE8F4", L"새 폴더");
     menu.Line();
     menu.Sub(L"\uE7C2", L"위치", sides);
@@ -3783,6 +3844,7 @@ void DockMenu() {
     if (choice >= kModes) return SetMode(static_cast<Mode>(choice - kModes));
     if (choice >= kSides) return SetSide(static_cast<Side>(choice - kSides));
     switch (choice) {
+    case kUpdate: OpenLatestRelease(); break;
     case kNew: NameFolder(NewGroup()); break;
     case kFold: SetCollapsed(!g.collapsed); break;
     case kTaskManager: Open(L"taskmgr.exe"); break;
@@ -3859,6 +3921,11 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
     case kMsgSettings:
         OpenSettings(g.page);
         return 0;
+    case kMsgLatest:
+        if (!g.updates) return 0;
+        if (wparam) g.latest = wparam;
+        SetTimer(hwnd, kTimerUpdate, wparam ? 24 * kHour : kHour, nullptr);
+        return 0;
     case kMsgTick:
         RunTimers();
         g.ticking = false;
@@ -3883,6 +3950,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) 
         case kTimerShrink: ShrinkWhenLeft(); break;
         case kTimerSpring: Spring(); break;
         case kTimerRoom: StepRoom(); break;
+        case kTimerUpdate: LookForUpdate(); break;
         case kTimerIme: UpdateIme(); break;
         case kTimerTray:
             KillTimer(hwnd, kTimerTray);
@@ -4200,6 +4268,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     g.showTaskbar = ReadSetting(L"ShowTaskbar") != 0;
     g.magnify = ReadSetting(L"Magnify", 1) != 0;
     g.badges = ReadSetting(L"Badges", 1) != 0;
+    g.updates = ReadSetting(L"Updates", 1) != 0;
     g.blur = ReadSetting(L"Blur", ReadSetting(L"EnableTransparency", 1, kThemeKey)) != 0;
     g.clear = std::min(ReadSetting(L"Clear", std::lround(kClear * 100)) / 100.0f, 1.0f);
     g.mode = static_cast<Mode>(std::min<DWORD>(ReadSetting(L"Mode"), 2));
@@ -4226,6 +4295,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     StartGuard();
     Refresh();  // Without waiting for the first reading, which can take long.
     SetTimer(g.bar.hwnd, kTimerIme, 300, nullptr);
+    if (g.updates) SetTimer(g.bar.hwnd, kTimerUpdate, kMinute, nullptr);  // Once Windows has settled down.
 
     HWINEVENTHOOK hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForeground, 0, 0,
                                          WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
